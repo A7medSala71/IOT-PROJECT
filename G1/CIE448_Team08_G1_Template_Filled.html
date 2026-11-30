@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CIE448 Team08 G1</title>
+<style>
+  @page {
+    size: A4;
+    margin: 18mm 17mm 22mm 17mm;
+    @bottom-left  { content: ""; border-top: 1.5px solid #000; }
+    @bottom-right { content: "Page " counter(page); border-top: 1.5px solid #000;
+                    font-family: "Times New Roman", Times, serif; font-size: 10pt;
+                    text-align: right; vertical-align: top; padding-top: 6mm; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #fff; }
+  body { font-family: Arial, Helvetica, sans-serif; font-size: 9pt; color: #333; line-height: 1.3; }
+
+  .cover { text-align: center; margin-bottom: 4mm; }
+  .cover h1 { font-size: 19pt; color: #444; margin: 2mm 0 3mm; font-weight: bold; letter-spacing: .2px; }
+  .cover .sub { font-size: 9.4pt; color: #444; margin: 0 0 4mm; }
+  .cover .team-label { font-weight: bold; color: #555; font-size: 10pt; margin-bottom: 1.5mm; }
+  .cover .team { display: flex; justify-content: center; gap: 7mm; flex-wrap: wrap; font-size: 9.4pt; color: #444;
+                 border-bottom: 1.5px solid #000; padding-bottom: 1.5mm; }
+
+  h2 { font-family: "Times New Roman", Times, serif; font-size: 12.5pt; color: #000; font-weight: bold;
+       text-transform: uppercase; border-bottom: 1.5px solid #000; margin: 4.2mm 0 1.8mm; padding-bottom: .5mm;
+       break-after: avoid; page-break-after: avoid; }
+  h2.sans { font-family: Arial, Helvetica, sans-serif; font-size: 11pt; color: #444; padding-left: 5mm; }
+  h3 { font-family: Arial, Helvetica, sans-serif; font-size: 10pt; color: #444; margin: 2.2mm 0 .6mm 5mm;
+       break-after: avoid; page-break-after: avoid; }
+  p { margin: 0 0 1.5mm 5mm; }
+  ul { margin: 0 0 1mm 0; padding-left: 9mm; }
+  li { margin: 0 0 .8mm; }
+  li b, p b { color: #222; }
+  .keep { break-inside: avoid; page-break-inside: avoid; }
+  .pb { break-before: page; page-break-before: always; }
+
+  table { width: 100%; border-collapse: collapse; border: 1.5px solid #000; margin: 1mm 0 1.5mm; font-size: 8.2pt; }
+  th { font-family: "Times New Roman", Times, serif; font-size: 9.2pt; text-align: left; background: #efefef;
+       border: 1px solid #000; padding: .9mm 1.6mm; color: #000; }
+  td { border: 1px solid #000; padding: .9mm 1.6mm; vertical-align: top; color: #333; }
+  tr { break-inside: avoid; page-break-inside: avoid; }
+  td.id { font-family: "Times New Roman", Times, serif; font-weight: bold; color: #000; font-size: 9.6pt; white-space: nowrap; }
+  td.mod { color: #444; }
+  .note { font-size: 8.6pt; color: #555; margin: 1mm 0 2mm 5mm; }
+  .formula { font-family: "Times New Roman", Times, serif; font-size: 11pt; text-align: center; margin: 1.5mm 0 2mm; color: #111; }
+  svg { display: block; width: 100%; height: auto; }
+  svg text { font-family: Arial, Helvetica, sans-serif; }
+</style>
+</head>
+<body>
+
+<!-- ===================== PAGE 1 ===================== -->
+<div class="cover">
+  <h1>AGRITWIN SMART FIELD BOX</h1>
+  <p class="sub" style="margin-left:0">Edge-AI crop-profit advisor and automatic irrigation controller on ESP32 &middot; CIE 448 Team 08 &middot; G1 Product and Architecture</p>
+  <div class="team-label">Project Team:</div>
+  <div class="team">
+    <span>Ahmed Salah - 202200212</span>
+    <span>Omar Tamer - 202300713</span>
+    <span>Adam Mostafa - 202300816</span>
+    <span>Ali Ayman - 202300870</span>
+  </div>
+</div>
+
+<h2>Project Concept Overview</h2>
+<p>A mains-powered control box, built on an ESP32, that monitors soil nutrients (N, P, K), soil moisture, rain and microclimate, waters the field through a 12 V solenoid valve, and runs a small on-device model that recommends which crop will earn the most profit per feddan. Green and red lamps on the box show at a glance whether it is running or has a fault, and a Firebase web dashboard shows live data, valve state and the recommendation.</p>
+<p><b>Core workflow:</b> install the box and probes &rarr; the box samples and uploads readings &rarr; it opens the valve when soil is dry and closes it at the target &rarr; after a 7-day baseline it ranks the top 3 crops by expected profit &rarr; any fault turns the red lamp on and is logged. The project extends the AgriTwin field-sensor node from our summer internship (Track 7) into a complete IoT product.</p>
+
+<h2>1. Target Audience</h2>
+<ul>
+  <li><b>Primary users:</b> smallholder farmers and farm managers in Egypt with a 1&ndash;5 feddan plot who choose a crop each season and irrigate daily.</li>
+  <li><b>Secondary users:</b> agricultural extension engineers who advise those farmers and can read the dashboard remotely.</li>
+  <li><b>Stakeholders:</b> the AgriTwin platform team, whose Farm Twin Core can ingest the box's readings.</li>
+</ul>
+
+<h2>2. Problem Statement</h2>
+<ul>
+  <li><b>Crop choice without data:</b> crops are chosen by habit or by copying neighbours, without a soil test; lab tests take days and say nothing about which crop pays best at current prices.</li>
+  <li><b>Manual, fixed irrigation:</b> watering by hand on a fixed routine wastes water when the soil is already moist and stresses the crop when it is dry.</li>
+  <li><b>Silent failures:</b> a broken sensor, a lost internet connection or a stuck valve goes unnoticed until the crop is damaged.</li>
+</ul>
+
+<h2>3. Value Proposition</h2>
+<ul>
+  <li><b>Profit-ranked crop advice on site:</b> about 7 days after installation the farmer gets the top 3 crops ranked by expected profit (EGP per feddan), each with a confidence score, computed on the box so it works without internet.</li>
+  <li><b>Hands-free, visible operation:</b> the valve keeps soil moisture inside a target band; the red lamp shows any fault and the green lamp shows normal running, for about 2,400 EGP of hardware.</li>
+</ul>
+
+<h2>4. Key Hardware &amp; Software Resources</h2>
+<table>
+  <thead><tr><th style="width:27%">Component</th><th style="width:36%">Specification</th><th>Primary Operational Function</th></tr></thead>
+  <tr><td>ESP32 dev board</td><td>Dual-core 240 MHz, 520 KB SRAM, 4 MB flash, Wi-Fi + BT, 2 spare UARTs</td><td>Controller: sensing, irrigation and fault logic, edge crop model, Wi-Fi to Firebase</td></tr>
+  <tr><td>RS485 NPK soil probe + MAX485</td><td>Modbus RTU 9600 8N1, 12 V supply; TTL-to-RS485 converter</td><td>Soil N, P, K in mg/kg (probe owned from internship)</td></tr>
+  <tr><td>Soil moisture sensor module</td><td>Analog output to ADC1 (GPIO35)</td><td>Soil moisture (%) for irrigation and the model</td></tr>
+  <tr><td>DHT11 + BMP180 modules</td><td>DHT11 1-wire (GPIO4); BMP180 I2C (GPIO21/22)</td><td>Air humidity, temperature and pressure</td></tr>
+  <tr><td>Rain sensor (LM393)</td><td>Rain panel + comparator board, analog to ADC1 (GPIO34)</td><td>Rain detection; pauses irrigation</td></tr>
+  <tr><td>12 V solenoid valve + 5 V relay</td><td>DC valve, 1/2"&ndash;3/4", normally closed; opto-isolated relay on GPIO26</td><td>Opens and closes the irrigation line</td></tr>
+  <tr><td>2 &times; 22 mm 220 V lamps + 2-ch SSR</td><td>Green and red AC indicator lamps; 5 V-controlled SSR on GPIO25 / GPIO27</td><td>Running (green) and fault (red) indication</td></tr>
+  <tr><td>12 V 2 A supply + LM2596 buck</td><td>220 V AC wall plug in; 12 V and 5 V rails out</td><td>Powers valve, NPK probe, ESP32, relay and SSR</td></tr>
+  <tr><td>Panel box 13 &times; 28 &times; 21 cm + assembly parts</td><td>Dot PCB 8 &times; 12 cm, headers, spacers, terminal blocks, jumper wires</td><td>Encloses and wires all electronics</td></tr>
+  <tr><td>Firebase (free plan)</td><td>Realtime Database, Authentication, Hosting; HTTPS/TLS</td><td>Cloud storage, command path, sign-in and hosted dashboard</td></tr>
+  <tr><td>Firmware and ML tools</td><td>Arduino IDE / PlatformIO, ModbusMaster, DHT, BMP085, Firebase client; Python, scikit-learn, emlearn; Git</td><td>Firmware build, model training and C export, version control</td></tr>
+</table>
+
+<h2>5. Key Operational Activities</h2>
+<ul>
+  <li><b>Sense and control:</b> sample soil and climate on a fixed schedule, run hysteresis control of the valve with a maximum run time, check six fault types every second and drive the lamps.</li>
+  <li><b>Decide on the edge:</b> average readings over a 7-day window, run the crop model, rank suitable crops by expected profit using the latest price, yield and cost table, and publish the top 3.</li>
+  <li><b>Sync and maintain:</b> upload readings to Firebase, buffer up to 7 days when offline, receive commands and price updates, and recalibrate N, P, K against a lab soil test each season.</li>
+</ul>
+
+<h2>6. Key Strategic Partners</h2>
+<ul>
+  <li><b>AgriTwin programme:</b> supervisors Dr. Tamer Ashour and Dr. Ahmed Abd Rabou (Track 7); Track 1 Farm Twin Core for data ingestion; Tracks 4A/4B for crop-mix and price data.</li>
+  <li><b>Agronomist and soil lab:</b> validate the candidate crop list and the recommendations, and provide reference soil tests for calibration. Electronics retailers in Egypt supply parts; Google Firebase hosts the cloud side.</li>
+</ul>
+
+<h2>7. Cost Structure &amp; Optimization</h2>
+<ul>
+  <li><b>Hardware cost estimate:</b> about <b>2,413 EGP</b> from the Track 7 component price list (largest items: panel box 650, ESP32 375, valve 275, SSR 150, soil sensor 147.5). The NPK probe is reused from the internship. Recommended additions: input fuse, flyback diode, cable glands; 3 lab soil tests (about 1,200 EGP) for calibration.</li>
+  <li><b>Optimization:</b> reuse of internship parts; Firebase free plan, so no server cost (traffic about 30 KB per day); on-device inference, so no cloud compute; capacitive soil probe bought only if the resistive one corrodes.</li>
+</ul>
+
+<h2>8. Delivery Channels</h2>
+<ul>
+  <li><b>On site:</b> the installed box with its green and red lamps, readable by anyone at the field.</li>
+  <li><b>Remote:</b> a web dashboard on Firebase Hosting (phone or laptop browser) for the farmer and extension engineer, with optional data sharing into the AgriTwin platform.</li>
+</ul>
+
+<!-- ===================== REQUIREMENTS ===================== -->
+<h2>9. System Requirements &amp; Verification Criteria (Part 1)</h2>
+<table>
+  <thead><tr><th style="width:6%">ID</th><th style="width:15%">Module / Focus</th><th style="width:50%">Functional Requirement Statement</th><th>Verification Test</th></tr></thead>
+  <tr><td class="id">R1</td><td class="mod">Sensing</td><td>Record all 8 channels (N, P, K, soil moisture, temperature, humidity, pressure, rain) with time, sequence number and status bits; &ge; 99 % complete over 24 h; a failed sensor is flagged, never reported as 0</td><td>24 h bench run; unplug each sensor once and check the flag</td></tr>
+  <tr><td class="id">R2</td><td class="mod">Sensor accuracy</td><td>Moisture within &plusmn;5 points of gravimetric; temperature &plusmn;1 &deg;C and humidity &plusmn;5 %RH of a reference meter; N, P, K error vs lab test reported, target &plusmn;30 %</td><td>3 soil samples &times; 3 moisture levels; reference meter; 3 lab samples</td></tr>
+  <tr><td class="id">R3</td><td class="mod">Cloud delivery</td><td>&ge; 95 % of scheduled readings stored in Firebase over a 72 h run</td><td>Count sequence-number gaps in the database</td></tr>
+  <tr><td class="id">R4</td><td class="mod">Latency</td><td>95th-percentile sensor-to-dashboard latency &le; 10 s</td><td>Node (NTP) vs server timestamps over 200 records</td></tr>
+  <tr><td class="id">R5</td><td class="mod">Offline buffer</td><td>No data lost for a Wi-Fi outage up to 6 h; backlog uploaded within 10 min of reconnection</td><td>Router off for 6 h, then check sequence numbers</td></tr>
+  <tr><td class="id">R6</td><td class="mod">Edge model size</td><td>Model &le; 64 KB flash and &le; 32 KB RAM; inference &le; 100 ms at 240 MHz</td><td>Build size report; heap check; 1,000 timed runs</td></tr>
+  <tr><td class="id">R7</td><td class="mod">Edge model accuracy</td><td>&ge; 90 % top-1 and &ge; 97 % top-3 on a held-out split; on-device output matches the PC model on 200 test vectors</td><td>Offline evaluation; serial replay harness</td></tr>
+  <tr><td class="id">R8</td><td class="mod">Profit ranking</td><td>Top 3 crops with profit (EGP/feddan) and confidence; ranking equals the reference in 20 price scenarios; new price table applies within 1 min without reflashing</td><td>Scripted price updates vs spreadsheet reference</td></tr>
+</table>
+
+<h2>9. System Requirements &amp; Verification Criteria (Part 2)</h2>
+<table>
+  <thead><tr><th style="width:6%">ID</th><th style="width:15%">Module / Focus</th><th style="width:50%">Functional Requirement Statement</th><th>Verification Test</th></tr></thead>
+  <tr><td class="id">R9</td><td class="mod">Auto irrigation</td><td>Valve opens within 60 s of moisture falling below the lower threshold (default 30 %) and closes at the upper threshold (default 45 %); a 30 min maximum run time is always enforced; rain pauses watering</td><td>10 dry/wet cycles in a soil tub on a water line</td></tr>
+  <tr><td class="id">R10</td><td class="mod">Manual valve command</td><td>20 of 20 open/close commands from the dashboard executed and acknowledged within 15 s; invalid commands rejected with an error code</td><td>Scripted command run with timing log</td></tr>
+  <tr><td class="id">R11</td><td class="mod">Fault indication</td><td>Red lamp on within 30 s of any of the 6 faults in section 14 (blinking for connectivity faults); green lamp on while powered and running; fault code shown on the dashboard</td><td>Inject each fault type once</td></tr>
+  <tr><td class="id">R12</td><td class="mod">Fail-safe valve</td><td>Valve closed after power loss, reboot, watchdog reset or loss of the moisture reading</td><td>Cut mains while watering; unplug the moisture probe</td></tr>
+  <tr><td class="id">R13</td><td class="mod">Security</td><td>TLS to Firebase; one account per box; security rules allow writes only to the box's own path; unauthenticated requests rejected</td><td>REST calls without and with a wrong token</td></tr>
+  <tr><td class="id">R14</td><td class="mod">Recovery</td><td>Reconnects within 60 s after Wi-Fi returns; watchdog recovers a hung sensor bus within 30 s; settings survive a power cut</td><td>Router off/on; RS485 line pulled; mains off/on</td></tr>
+  <tr><td class="id">R15</td><td class="mod">Electrical safety</td><td>220 V side (supply input, lamps, SSR load) fused, on terminal blocks and separated from low-voltage parts; box interior &le; 50 &deg;C after 24 h</td><td>Wiring checklist and continuity check by a second member; 24 h temperature log</td></tr>
+</table>
+
+<h2>10. Demonstration &amp; Verification Plan</h2>
+<ul>
+  <li><b>Bench test (G2):</b> 24 h run with all sensors on the desk; inject each of the 6 faults and time the red lamp (R1, R11, R14); run 20 scripted valve commands (R10).</li>
+  <li><b>Irrigation test (G2&ndash;G3):</b> soil tub on a water line; 10 dry/wet cycles to time valve opening, closing and the maximum run time; cut mains while watering to prove the valve closes (R9, R12).</li>
+  <li><b>Model test (G2):</b> held-out accuracy, 200-vector replay comparing node and PC outputs, and 20 price scenarios against a spreadsheet (R6&ndash;R8).</li>
+  <li><b>Field test (G3):</b> 72 h at the test site for delivery, latency and a 6 h router-off outage (R3&ndash;R5); calibration against 3 lab soil samples (R2).</li>
+  <li><b>Acceptance:</b> a requirement passes only when its criterion is met; each test is logged with date, tester and raw data in the repository, and failures are reported with their cause.</li>
+</ul>
+
+<h2>11. Minimum Viable Product (MVP) Scope</h2>
+<ul>
+  <li><b>One complete box:</b> moisture, N, P, K and climate sensing &rarr; Firebase &rarr; dashboard, with buffering when offline.</li>
+  <li><b>Irrigation and indication:</b> automatic and manual valve control with fail-safe close; green and red lamps covering 6 fault types.</li>
+  <li><b>Edge decision:</b> crop model with profit ranking for about 10 crops relevant to Egypt.</li>
+  <li><b>Out of scope:</b> multi-zone irrigation, battery or solar power, LoRaWAN, disease detection, satellite data, multi-crop land allocation.</li>
+</ul>
+
+<!-- ===================== SPECS ===================== -->
+<h2>12. Detailed Sensor Technical Specifications</h2>
+<p class="note" style="margin-top:0">Typical datasheet values for the module types in our price list; the exact parts are checked on arrival and accuracy is measured in R2.</p>
+<div class="keep"><h3>12.1 RS485 NPK soil probe (with MAX485)</h3>
+<ul><li>5&ndash;30 V DC (12 V rail); Modbus RTU 9600 8N1, address 1, N/P/K in registers 0x1E&ndash;0x20; 0&ndash;1999 mg/kg, 1 mg/kg resolution. Low-cost probes infer nutrients from conductivity, so a 2-point calibration is applied and checked against lab tests. Every 15 min, median of 3.</li></ul></div>
+<div class="keep"><h3>12.2 Soil moisture sensor</h3>
+<ul><li>Analog 0&ndash;3.3 V into ADC1 GPIO35 (12-bit; ADC2 is unusable while Wi-Fi is on). Calibrated dry/saturated to volumetric %; median of 5; rail readings flagged as a broken probe. Every 1 min while watering, else 15 min; powered only while reading to slow corrosion.</li></ul></div>
+<div class="keep"><h3>12.3 DHT11 and BMP180 (microclimate)</h3>
+<ul><li>DHT11: 0&ndash;50 &deg;C (&plusmn;2 &deg;C), 20&ndash;90 %RH (&plusmn;5 %RH), 1-wire GPIO4. BMP180: 300&ndash;1100 hPa, 0.1 &deg;C resolution, I2C GPIO21/22, primary temperature source. Both every 5 min, with retry on failure.</li></ul></div>
+<div class="keep"><h3>12.4 Rain sensor (LM393)</h3>
+<ul><li>Rain panel plus comparator board; analog into ADC1 GPIO34 with a wet/dry threshold; every 1 min; rain pauses irrigation.</li></ul></div>
+<div class="keep"><h3>12.5 Solenoid valve and relay (actuator)</h3>
+<ul><li>12 V DC, 1/2"&ndash;3/4", normally closed, so it shuts on any power loss (coil current measured in G2, about 0.5 A expected). Driven by a 5 V opto-isolated relay from GPIO26 (not a strapping pin, so no pulse at boot), with a flyback diode.</li></ul></div>
+<div class="keep"><h3>12.6 Indicator lamps and SSR (actuator)</h3>
+<ul><li>Two 22 mm 220 V AC lamps on the box door via a 2-channel 5 V SSR from GPIO25 (green) and GPIO27 (red). Green: powered and running; red steady: hardware fault; red blinking (1 Hz): connectivity fault. SSR drive from 3.3 V is bench-tested first; a transistor driver is added if needed.</li></ul></div>
+
+<div class="keep"><h2 class="sans">13. Edge / Processing Subsystem Architecture</h2>
+<svg viewBox="0 0 680 150" role="img" aria-label="Edge crop-profit pipeline on the ESP32">
+  <defs><marker id="a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#555"/></marker></defs>
+  <g font-size="10.5" text-anchor="middle" fill="#222">
+    <rect x="2" y="30" width="100" height="56" rx="6" fill="#fff" stroke="#555"/>
+    <text x="52" y="54" font-weight="bold">Raw readings</text><text x="52" y="70" fill="#555">8 channels</text>
+    <rect x="118" y="30" width="100" height="56" rx="6" fill="#fff" stroke="#555"/>
+    <text x="168" y="54" font-weight="bold">Filter + calibrate</text><text x="168" y="70" fill="#555">median, status bits</text>
+    <rect x="234" y="30" width="100" height="56" rx="6" fill="#fff" stroke="#555"/>
+    <text x="284" y="54" font-weight="bold">7-day means</text><text x="284" y="70" fill="#555">7 features</text>
+    <rect x="350" y="30" width="100" height="56" rx="6" fill="#eef2f7" stroke="#1e3a5f" stroke-width="1.8"/>
+    <text x="400" y="54" font-weight="bold">Random forest</text><text x="400" y="70" fill="#333">s per crop (~10)</text>
+    <rect x="466" y="30" width="100" height="56" rx="6" fill="#eef2f7" stroke="#1e3a5f" stroke-width="1.8"/>
+    <text x="516" y="54" font-weight="bold">Profit ranking</text><text x="516" y="70" fill="#333">s&#183;Y&#183;P &#8722; C</text>
+    <rect x="582" y="30" width="96" height="56" rx="6" fill="#fff" stroke="#555"/>
+    <text x="630" y="54" font-weight="bold">Top 3 crops</text><text x="630" y="70" fill="#555">to Firebase</text>
+    <rect x="200" y="112" width="168" height="30" rx="6" fill="#fff" stroke="#999" stroke-dasharray="4 3"/>
+    <text x="284" y="131" fill="#555">pH (user) + rainfall normal</text>
+    <rect x="432" y="112" width="168" height="30" rx="6" fill="#fff" stroke="#999" stroke-dasharray="4 3"/>
+    <text x="516" y="131" fill="#555">yield, price, cost table</text>
+    <text x="340" y="16" fill="#555" font-size="10">Runs on the ESP32 daily at 06:00 and on recommend_now; works offline</text>
+  </g>
+  <g stroke="#555" stroke-width="1.3" fill="none">
+    <path d="M102 58H118" marker-end="url(#a13)"/><path d="M218 58H234" marker-end="url(#a13)"/>
+    <path d="M334 58H350" marker-end="url(#a13)"/><path d="M450 58H466" marker-end="url(#a13)"/>
+    <path d="M566 58H582" marker-end="url(#a13)"/>
+    <path d="M284 112V86" marker-end="url(#a13)"/><path d="M516 112V86" marker-end="url(#a13)"/>
+  </g>
+</svg></div>
+<ul>
+  <li><b>Firmware (FreeRTOS):</b> sensor and control tasks on core 1 (sampling, valve, fault checks, lamps); comms task on core 0 (Firebase over TLS, command and config streams); storage task (7-day LittleFS buffer); decision task (model); watchdog, NTP, settings in NVS.</li>
+  <li><b>Model:</b> random forest (10&ndash;20 trees, depth &le; 8) trained on the public Crop Recommendation dataset (N, P, K, temperature, humidity, pH, rainfall), limited to crops grown in Egypt, exported to C with emlearn (int8 MLP on TFLite Micro as comparison). Crops with suitability s &gt; 0.2 are ranked by:</li>
+</ul>
+<div class="formula">Profit<sub>c</sub> = s<sub>c</sub> &times; Y<sub>c</sub> &times; P<sub>c</sub> &minus; C<sub>c</sub> &nbsp;&nbsp;<span style="font-size:9pt;color:#555">(Y yield t/feddan, P price EGP/t, C cost EGP/feddan)</span></div>
+<ul>
+  <li><b>Resource budget (estimates):</b> firmware about 1.3 MB of a 1.9 MB partition; model &le; 64 KB flash and &le; 32 KB RAM; TLS heap about 60 KB of 320 KB; buffer about 32 KB; 12 V load about 0.85 A of the 2 A supply.</li>
+</ul>
+
+<div class="keep"><h2 class="sans">14. System Decision &amp; Action Matrix</h2>
+<table>
+  <thead><tr><th style="width:20%">Soil Moisture Signal</th><th style="width:20%">System Health Signal</th><th style="width:15%">System State</th><th>Automated Action &amp; Routing</th></tr></thead>
+  <tr><td>&ge; upper threshold (45 %)</td><td>All checks pass</td><td>Normal</td><td>Valve closed; green on, red off; normal upload to Firebase</td></tr>
+  <tr><td>&lt; lower threshold (30 %), no rain</td><td>All checks pass</td><td>Irrigating</td><td>Open valve; close at upper threshold or after 30 min; log event to dashboard</td></tr>
+  <tr><td>Any</td><td>Wi-Fi or Firebase lost &gt; 60 s</td><td>Offline</td><td>Keep irrigating locally; buffer records; red lamp blinks; upload backlog on reconnect</td></tr>
+  <tr><td>Reading at ADC rail or 3 failed reads</td><td>Sensor fault (any sensor)</td><td>Degraded</td><td>Close valve (fail-safe); red lamp steady; fault code to dashboard; manual watering only, with max run time</td></tr>
+  <tr><td>Valve open, rise &lt; 2 points in 15 min</td><td>Valve or water-supply fault</td><td>Fault</td><td>Close valve; red lamp steady; alert &ldquo;check valve or water supply&rdquo;</td></tr>
+  <tr><td>7-day window done or recommend_now</td><td>N, P, K and climate readings valid</td><td>Recommending</td><td>Run model; publish top 3 with profit; if N, P, K invalid, use lab values or report why skipped</td></tr>
+</table>
+<p class="note">The 6 fault types that light the red lamp: (1) Wi-Fi lost, (2) Firebase unreachable, (3) sensor not responding, (4) sensor reading at the ADC rail (burnt, open or shorted), (5) valve or water-supply fault, (6) unexpected watchdog or brown-out reset (red for 10 min, logged).</p></div>
+
+<div class="keep"><h2>15. System Architecture &amp; Telemetry Data Flow Pipeline</h2>
+<p><b>Physical interfaces:</b> RS485 Modbus (NPK), ADC1 (soil, rain), 1-wire (DHT11), I2C (BMP180); GPIO26 &rarr; relay &rarr; 12 V valve; GPIO25/27 &rarr; SSR &rarr; 220 V lamps; 220 V wall plug &rarr; 12 V supply &rarr; 5 V buck. <b>Data path:</b> box &rarr; Firebase over HTTPS/TLS: <code>/nodes/&lt;id&gt;/telemetry/&lt;seq&gt;</code>, <code>reco</code>, <code>status</code> (60 s heartbeat), <code>ack</code>. <b>Command path:</b> dashboard &rarr; <code>/nodes/&lt;id&gt;/cmd</code> and <code>config/prices</code>, streamed to the box, which acknowledges each command.</p>
+<svg viewBox="0 0 680 230" role="img" aria-label="System architecture: physical node, Firebase server, user app">
+  <defs>
+    <marker id="a15" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4b5563"/></marker>
+  </defs>
+  <g font-size="10">
+    <!-- physical node -->
+    <rect x="4" y="8" width="214" height="214" rx="10" fill="#e3f2fd" stroke="#1e88e5" stroke-width="2"/>
+    <text x="111" y="28" text-anchor="middle" font-weight="bold" fill="#0d47a1">PHYSICAL NODE (panel box)</text>
+    <rect x="16" y="38" width="190" height="42" rx="6" fill="#fff" stroke="#1e88e5"/>
+    <text x="24" y="54" font-weight="bold" fill="#222">Microcontroller: ESP32</text><text x="24" y="70" fill="#444">control, fault checks, edge model</text>
+    <rect x="16" y="88" width="190" height="42" rx="6" fill="#fff" stroke="#1e88e5"/>
+    <text x="24" y="104" font-weight="bold" fill="#222">Sensors</text><text x="24" y="120" fill="#444">NPK, soil, rain, DHT11, BMP180</text>
+    <rect x="16" y="138" width="190" height="42" rx="6" fill="#fff" stroke="#1e88e5"/>
+    <text x="24" y="154" font-weight="bold" fill="#222">Actuators</text><text x="24" y="170" fill="#444">12 V valve (relay), 2 lamps (SSR)</text>
+    <rect x="16" y="188" width="190" height="26" rx="6" fill="#fff" stroke="#1e88e5"/>
+    <text x="24" y="205" fill="#444"><tspan font-weight="bold" fill="#222">Power:</tspan> 220 V &#8594; 12 V &#8594; 5 V</text>
+    <!-- server -->
+    <rect x="240" y="8" width="230" height="214" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
+    <text x="355" y="28" text-anchor="middle" font-weight="bold" fill="#14532d">GATEWAY / SERVER (Firebase)</text>
+    <rect x="252" y="38" width="206" height="42" rx="6" fill="#fff" stroke="#16a34a"/>
+    <text x="260" y="54" font-weight="bold" fill="#222">API: Realtime Database</text><text x="260" y="70" fill="#444">HTTPS/TLS writes + streams</text>
+    <rect x="252" y="88" width="206" height="42" rx="6" fill="#fff" stroke="#16a34a"/>
+    <text x="260" y="104" font-weight="bold" fill="#222">Processing: Auth + rules</text><text x="260" y="120" fill="#444">one account per box, own path</text>
+    <rect x="252" y="138" width="100" height="76" rx="6" fill="#fff" stroke="#16a34a"/>
+    <text x="260" y="156" font-weight="bold" fill="#222">Storage</text><text x="260" y="172" fill="#444">telemetry,</text><text x="260" y="186" fill="#444">reco, status,</text><text x="260" y="200" fill="#444">cmd, ack</text>
+    <rect x="358" y="138" width="100" height="76" rx="6" fill="#fff" stroke="#16a34a"/>
+    <text x="366" y="156" font-weight="bold" fill="#222">Logic</text><text x="366" y="172" fill="#444">offline after 3</text><text x="366" y="186" fill="#444">missed beats;</text><text x="366" y="200" fill="#444">price versions</text>
+    <!-- user app -->
+    <rect x="492" y="8" width="184" height="214" rx="10" fill="#faf5ff" stroke="#9333ea" stroke-width="2"/>
+    <text x="584" y="28" text-anchor="middle" font-weight="bold" fill="#581c87">USER APP (web dashboard)</text>
+    <rect x="504" y="38" width="160" height="80" rx="6" fill="#fff" stroke="#9333ea"/>
+    <text x="512" y="56" font-weight="bold" fill="#222">Alerts</text><text x="512" y="72" fill="#444">fault banner + code,</text><text x="512" y="86" fill="#444">offline box, valve fault;</text><text x="512" y="100" fill="#444">red lamp on site</text>
+    <rect x="504" y="126" width="160" height="88" rx="6" fill="#fff" stroke="#9333ea"/>
+    <text x="512" y="144" font-weight="bold" fill="#222">Dashboard</text><text x="512" y="160" fill="#444">live readings, valve</text><text x="512" y="174" fill="#444">open/close, thresholds,</text><text x="512" y="188" fill="#444">top-3 crops, price</text><text x="512" y="202" fill="#444">table editor</text>
+  </g>
+  <g stroke-width="1.6" fill="none">
+    <path d="M218 96H240" stroke="#1e88e5" marker-end="url(#a15)"/>
+    <path d="M240 150H218" stroke="#ea580c" stroke-dasharray="4 3" marker-end="url(#a15)"/>
+    <path d="M470 96H492" stroke="#1e88e5" marker-end="url(#a15)"/>
+    <path d="M492 150H470" stroke="#ea580c" stroke-dasharray="4 3" marker-end="url(#a15)"/>
+  </g>
+</svg>
+<p class="note">Solid blue arrows: data (telemetry, recommendation, status, acknowledgements). Dashed orange arrows: commands (valve, thresholds, recommend_now, price table). Optional: the database forwards readings to the AgriTwin Farm Twin Core over HTTP.</p></div>
+
+<h2>16. Operational Pipeline Details</h2>
+<ul>
+  <li><b>Sampling:</b> N, P, K and soil moisture every 15 min (moisture every 1 min while watering); temperature, humidity and pressure every 5 min; rain every 1 min; heartbeat every 60 s; crop model daily at 06:00. Each record is about 250 B of JSON with a sequence number.</li>
+  <li><b>Commands:</b> valve_open, valve_close, set_thresholds (10&ndash;80 %), set_interval (1&ndash;60 min), set_ph, recommend_now, reboot, and price-table updates. Each carries a command ID, is range-checked, and is acknowledged on <code>ack</code> with a result code.</li>
+  <li><b>Recovery:</b> 7-day offline buffer drained on reconnect; Wi-Fi reconnect with back-off; task watchdog; normally closed valve and 30 min maximum run time; settings kept in flash across power cuts.</li>
+  <li><b>Security:</b> TLS to Firebase; one account per box; rules restrict each box to its own path; farmer login for the dashboard; Wi-Fi and Firebase credentials kept out of the Git repository.</li>
+</ul>
+
+</body>
+</html>

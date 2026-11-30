@@ -1,0 +1,7 @@
+# Real credentials - never commit
+secrets.h
+backup/sketch_nov30a_original.ino.txt
+
+# Archives (the .rar bundles secrets.h)
+*.rar
+*.zip

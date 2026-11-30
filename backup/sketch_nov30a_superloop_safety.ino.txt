@@ -1,0 +1,953 @@
+#include <Wire.h>
+#include <Adafruit_BMP085.h>
+#include <ModbusMaster.h>
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <time.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
+#include "DHT.h"
+
+#include "addons/RTDBHelper.h"
+
+// ==========================================
+// 1. NETWORK, TIME & FIREBASE CREDENTIALS
+// ==========================================
+// [SAFETY UPDATE] Credentials moved to secrets.h (git-ignored) so the database
+// secret is not published with the source. Template: secrets.example.h
+#include "secrets.h"
+
+#define FIREBASE_LATEST_PATH  "/fields/field_1/latest"
+#define FIREBASE_LOGS_PATH    "/fields/field_1/logs"
+#define FIREBASE_BENCH_PATH   "/fields/field_1/latency_benchmark"
+
+// NTP Time Config (Egypt Standard Time = UTC+2 -> 7200 sec)
+const char* NTP_SERVER_1    = "pool.ntp.org";
+const char* NTP_SERVER_2    = "time.google.com";
+const long  GMT_OFFSET_SEC  = 7200;
+const int   DAYLIGHT_OFFSET = 0;
+
+// ==========================================
+// 2. PIN ASSIGNMENTS
+// ==========================================
+#define RAIN_PIN         34
+#define SOIL_PIN         35
+#define DHTPIN           4
+#define DHTTYPE          DHT11  // Change to DHT22 if using a white sensor
+
+#define RX2_PIN          16     // MAX485 RO -> ESP32 GPIO 16
+#define TX2_PIN          17     // MAX485 DI -> ESP32 GPIO 17
+#define MAX485_DE_RE     32     // MAX485 DE & RE (shorted together) -> ESP32 GPIO 32
+
+#define I2C_SDA          21     // BMP180 SDA
+#define I2C_SCL          22     // BMP180 SCL
+
+#define RELAY_VALVE      25     // 2-Relay IN1 -> 12V Solenoid Valve
+#define RELAY_AUX        26     // 2-Relay IN2 -> Spare Auxiliary Relay
+#define LAMP_GREEN       27     // SSR #1 CH1  -> 220V Green Lamp (Always ON)
+#define LAMP_RED         14     // SSR #2 CH1  -> 220V Red Lamp (Fault Alert)
+
+// Low-Level Trigger Constants (LOW = ON, HIGH = OFF)
+#define RELAY_ON         LOW
+#define RELAY_OFF        HIGH
+
+// ==========================================
+// 3. TIMING & FILTERING SETTINGS
+// ==========================================
+const unsigned long SENSOR_CHECK_INTERVAL = 30000UL;   // Check sensors & valve locally every 30 seconds
+const unsigned long CLOUD_SYNC_INTERVAL   = 900000UL;  // Push filtered logs to Firebase every 15 minutes
+const int FILTER_SAMPLES = 5;                          // Take 5 samples, drop min/max, average middle 3
+
+// ==========================================
+// 4. CALIBRATION & IRRIGATION THRESHOLDS
+// ==========================================
+const uint16_t N_OFFSET = 37, P_OFFSET = 52, K_OFFSET = 104;
+const float N_SCALE = 5.0, P_SCALE = 2.5, K_SCALE = 6.67;
+
+// Soil probe calibration (raw ADC counts). Measure in dry air / dry soil and in
+// saturated soil, then update. NOTE: the dry endpoint must end up BELOW
+// ADC_RAIL_HIGH, otherwise "very dry" cannot be told apart from a cut wire.
+const int   SOIL_RAW_DRY            = 4095;
+const int   SOIL_RAW_WET            = 1500;
+
+// Environmental & Soil Thresholds
+const int   SOIL_DRY_THRESHOLD      = 35;   // Irrigate if soil moisture < 35%
+const int   SOIL_WET_LIMIT          = 75;   // Stop/block irrigation if soil moisture >= 75%
+const int   SOIL_NPK_MAX_MOISTURE   = 55;   // Allow NPK-triggered watering only if soil < 55%
+const int   RAIN_STOP_THRESHOLD     = 35;   // Stop/block irrigation if rain wetness >= 35%
+const float HUMIDITY_HIGH_LIMIT     = 85.0; // Block irrigation if air humidity >= 85%
+const float TEMP_HEATWAVE_BOOST     = 35.0; // Lower dry threshold tolerance during extreme heat
+
+// Minimum Healthy NPK Levels (mg/kg)
+const uint16_t N_MIN_THRESHOLD      = 30;
+const uint16_t P_MIN_THRESHOLD      = 15;
+const uint16_t K_MIN_THRESHOLD      = 60;
+
+// Valve Run-Time & Cooldown Windows
+const unsigned long VALVE_RUN_DURATION_MS = 180000UL;  // Run valve for 3 minutes (180,000 ms) per cycle
+const unsigned long VALVE_COOLDOWN_MS     = 1800000UL; // Wait 30 minutes (1,800,000 ms) between cycles
+
+// Allowed Watering Windows (24-hour format, active once NTP syncs)
+const int MORNING_START_HOUR = 5,  MORNING_END_HOUR = 10; // 05:00 - 10:00
+const int EVENING_START_HOUR = 17, EVENING_END_HOUR = 22; // 17:00 - 22:00
+
+// ==========================================
+// 4b. [SAFETY UPDATE] FAULT-HANDLING SETTINGS
+// ==========================================
+// Watchdog: if loop() stalls (Firebase/TLS hang, I2C lock-up...) the ESP32
+// reboots, and setup() forces the valve closed. Prevents a hung MCU from
+// leaving the solenoid open indefinitely.
+const uint32_t WDT_TIMEOUT_MS = 60000;
+
+// Network retry pacing (the old code called WiFi.reconnect() on every loop pass)
+const unsigned long WIFI_RETRY_INTERVAL_MS = 30000UL;
+const unsigned long NTP_RETRY_INTERVAL_MS  = 60000UL;
+
+// Analog sensor fault detection (ESP32 12-bit ADC: 0..4095)
+const int ADC_RAIL_LOW   = 20;    // pinned at 0 V   -> shorted / unpowered sensor
+const int ADC_RAIL_HIGH  = 4090;  // pinned at 3.3 V -> open wire / unplugged probe
+const int ADC_MAX_SPREAD = 400;   // 5 samples spread wider than this -> floating input
+
+// Drought protection: below this level the plants are watered even when the
+// humidity/rain block or the time window would normally hold irrigation back
+// (prolonged drought stress is the toxic-squash risk the project targets).
+const int SOIL_CRITICAL_DRY = 20;
+
+// Irrigation effectiveness check: after a dry-triggered cycle the moisture
+// must rise. If it does not, the probe is out of the soil / not in the wetted
+// zone, the water supply is off, a pipe is broken or the valve is stuck.
+const int           MIN_MOISTURE_RISE              = 3;          // % expected rise
+const unsigned long RESPONSE_CHECK_DELAY_MS        = 600000UL;   // judge 10 min after closing (soak time)
+const unsigned long MIN_RUN_FOR_RESPONSE_CHECK_MS  = 60000UL;    // ignore cycles shorter than 1 min
+const int           MAX_NO_RESPONSE_CYCLES         = 3;          // then lock irrigation out
+const unsigned long LOCKOUT_RETRY_MS               = 21600000UL; // allow one test cycle after 6 h
+
+// Hard daily cap on cycles (protects against flooding/water waste from any
+// logic or sensor error). 10 x 3 min = 30 min of drip per day. Tune it to the
+// emitter flow rate and crop stage.
+const uint32_t MAX_CYCLES_PER_DAY = 10;
+const unsigned long DAY_MS        = 86400000UL;
+
+// Offline buffer: keep 24 h of 15-min records while Wi-Fi/Firebase is down
+const int LOG_BUFFER_SIZE         = 96;
+const int FLUSH_PER_PASS          = 4;   // upload at most N backlog records per 30 s pass
+
+// After a crash/brownout reset, keep the red lamp on for this long
+const unsigned long RESET_ALERT_MS = 1800000UL;
+
+// ==========================================
+// 5. GLOBAL OBJECTS & STATE
+// ==========================================
+ModbusMaster node;
+DHT dht(DHTPIN, DHTTYPE);
+Adafruit_BMP085 bmp;
+
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+bool bmpConnected   = false;
+bool firebaseReady  = false;
+bool firebaseOk     = true;
+bool timeSynced     = false;
+
+bool valveOpen          = false;
+unsigned long valveOpenedAt = 0;
+unsigned long valveClosedAt = 0;
+String valveReason      = "Startup Standby";
+
+// Latency Tracking Variables
+unsigned long bootCloudLatencyMs   = 0;
+unsigned long lastCloudLatencyMs   = 0;
+long          clockSkewMs          = 0;
+uint32_t      lastLocalValveLatUs  = 0;
+
+unsigned long lastSensorMillis = 0;
+unsigned long lastCloudMillis  = 0;
+
+// [SAFETY UPDATE] State for the new protections
+unsigned long lastWifiRetryMillis = 0;
+unsigned long lastNtpRetryMillis  = 0;
+
+int  lastSoilPercent       = -1;    // latest valid reading, used when a cycle starts
+int  moistureAtOpen        = 0;
+bool cycleDryTriggered     = false;
+bool responsePending       = false;
+int  noResponseCount       = 0;
+bool irrigationLockout     = false;
+unsigned long lockoutAt    = 0;
+int  moistureAtLockout     = 0;
+
+unsigned long capWindowStart = 0;   // rolling 24 h window when the clock is not synced
+
+esp_reset_reason_t resetReason = ESP_RST_UNKNOWN;
+bool abnormalReset         = false;
+bool valveWasOpenAtReset   = false;
+
+// Survive watchdog / panic / brownout resets (cleared on power-on), so a
+// reboot loop cannot reset the daily irrigation counter.
+#define RTC_STATE_MAGIC 0xA6717A11UL
+RTC_NOINIT_ATTR uint32_t rtcMagic;
+RTC_NOINIT_ATTR uint32_t rtcCyclesToday;
+RTC_NOINIT_ATTR int32_t  rtcDayKey;
+RTC_NOINIT_ATTR uint32_t rtcValveOpen;
+
+// Offline ring buffer of cloud records
+#define FLAG_VALVE_OPEN  0x01
+#define FLAG_DHT_OK      0x02
+#define FLAG_BMP_OK      0x04
+#define FLAG_NPK_OK      0x08
+#define FLAG_SOIL_OK     0x10
+#define FLAG_RAIN_OK     0x20
+#define FLAG_LOCKOUT     0x40
+#define FLAG_ERROR       0x80
+
+struct LogRecord {
+  uint64_t epochMs;          // 0 when the clock was not synced
+  uint32_t uptimeS;
+  float    tempC;            // NAN when unavailable
+  float    humPct;
+  float    pressHpa;
+  int16_t  rainPct;          // -1 when the sensor is faulty
+  int16_t  soilPct;          // -1 when the sensor is faulty
+  uint16_t n, p, k;
+  uint8_t  flags;
+  char     valveReason[72];
+};
+
+LogRecord logBuffer[LOG_BUFFER_SIZE];
+int      logHead    = 0;     // index of the oldest record
+int      logCount   = 0;
+uint32_t logDropped = 0;     // records lost because the buffer was full
+
+void preTransmission()  { digitalWrite(MAX485_DE_RE, HIGH); }
+void postTransmission() { digitalWrite(MAX485_DE_RE, LOW);  }
+
+// ==========================================
+// 6. TRIMMED-MEAN FILTER & TIMESTAMP HELPERS
+// ==========================================
+// Sorts arr in place (ascending) and returns the mean without min and max.
+float trimmedMean(float* arr, int count) {
+  for (int i = 0; i < count - 1; i++) {
+    for (int j = i + 1; j < count; j++) {
+      if (arr[j] < arr[i]) {
+        float tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+      }
+    }
+  }
+  float sum = 0;
+  int validCount = 0;
+  for (int i = 1; i < count - 1; i++) {
+    sum += arr[i];
+    validCount++;
+  }
+  return (validCount > 0) ? (sum / validCount) : arr[0];
+}
+
+// [SAFETY UPDATE] Call after trimmedMean() (needs the sorted array).
+// Rejects a probe that is unplugged (pinned high), shorted or unpowered
+// (pinned low) or floating (samples jump around).
+bool adcBatchValid(const float* sorted, int count, bool highRailIsFault) {
+  float median = sorted[count / 2];
+  float spread = sorted[count - 1] - sorted[0];
+  if (median <= ADC_RAIL_LOW) return false;
+  if (highRailIsFault && median >= ADC_RAIL_HIGH) return false;
+  if (spread > ADC_MAX_SPREAD) return false;
+  return true;
+}
+
+// True once NTP has set a real date (anything after 2025-01-01)
+bool clockValid() {
+  return time(nullptr) > 1735689600;
+}
+
+bool syncNtpTime(int maxRetries = 15) {
+  configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET, NTP_SERVER_1, NTP_SERVER_2);
+  struct tm timeinfo;
+  for (int i = 0; i < maxRetries; i++) {
+    esp_task_wdt_reset();
+    if (getLocalTime(&timeinfo, 500)) {
+      if (timeinfo.tm_year + 1900 >= 2025) {
+        timeSynced = true;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Returns ISO-8601 local timestamp for a given epoch, e.g. "2026-11-30T21:00:00+02:00"
+String isoFromEpochMs(uint64_t epochMs) {
+  if (epochMs == 0) {
+    return "1970-01-01T00:00:00+00:00";
+  }
+  time_t t = (time_t)(epochMs / 1000ULL);
+  struct tm timeinfo;
+  localtime_r(&t, &timeinfo);
+  char buf[30];
+  strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S+02:00", &timeinfo);
+  return String(buf);
+}
+
+uint64_t getEpochMillis() {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000ULL);
+}
+
+String getIsoTimestamp() {
+  if (!clockValid()) {
+    return "1970-01-01T00:00:00+00:00";
+  }
+  timeSynced = true;
+  return isoFromEpochMs(getEpochMillis());
+}
+
+const char* resetReasonText(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:  return "power_on";
+    case ESP_RST_EXT:      return "external_pin";
+    case ESP_RST_SW:       return "software";
+    case ESP_RST_PANIC:    return "crash_panic";
+    case ESP_RST_INT_WDT:  return "interrupt_watchdog";
+    case ESP_RST_TASK_WDT: return "task_watchdog";
+    case ESP_RST_WDT:      return "other_watchdog";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_DEEPSLEEP:return "deep_sleep";
+    default:               return "unknown";
+  }
+}
+
+bool isAbnormalReset(esp_reset_reason_t r) {
+  return r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT ||
+         r == ESP_RST_WDT   || r == ESP_RST_BROWNOUT;
+}
+
+// [SAFETY UPDATE] Hardware task watchdog on the loop task
+void setupWatchdog() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t wdtConfig = {
+    .timeout_ms     = WDT_TIMEOUT_MS,
+    .idle_core_mask = (1 << 0),   // keep the core's default idle-task check on CPU0
+    .trigger_panic  = true
+  };
+  // The Arduino core normally starts the watchdog already: just change its timeout
+  if (esp_task_wdt_reconfigure(&wdtConfig) != ESP_OK) {
+    esp_task_wdt_init(&wdtConfig);
+  }
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_MS / 1000, true);
+#endif
+  esp_task_wdt_add(NULL);  // watch the task running setup()/loop()
+}
+
+// ==========================================
+// 7. ACTUATOR & LAMP HELPERS
+// ==========================================
+void updateStatusLamps(bool errorDetected) {
+  digitalWrite(LAMP_GREEN, RELAY_ON);
+  digitalWrite(LAMP_RED, errorDetected ? RELAY_ON : RELAY_OFF);
+}
+
+void openValve(const String& reason, uint32_t decisionStartUs, bool dryTriggered) {
+  if (!valveOpen) {
+    valveOpen = true;
+    valveOpenedAt = millis();
+    digitalWrite(RELAY_VALVE, RELAY_ON);
+    lastLocalValveLatUs = micros() - decisionStartUs;
+
+    // [SAFETY UPDATE] bookkeeping for the daily cap and the response check
+    rtcCyclesToday++;
+    rtcValveOpen      = 1;
+    moistureAtOpen    = lastSoilPercent;
+    cycleDryTriggered = dryTriggered;
+    responsePending   = false;
+  }
+  valveReason = reason;
+}
+
+void closeValve(const String& reason, uint32_t decisionStartUs) {
+  if (valveOpen) {
+    valveOpen = false;
+    valveClosedAt = millis();
+    digitalWrite(RELAY_VALVE, RELAY_OFF);
+    lastLocalValveLatUs = micros() - decisionStartUs;
+    rtcValveOpen = 0;
+
+    // [SAFETY UPDATE] judge whether this cycle actually wetted the soil
+    if (cycleDryTriggered && (valveClosedAt - valveOpenedAt >= MIN_RUN_FOR_RESPONSE_CHECK_MS)) {
+      responsePending = true;
+    }
+  }
+  valveReason = reason;
+}
+
+bool isWithinWateringHours() {
+  struct tm timeinfo;
+  if (!clockValid() || !getLocalTime(&timeinfo, 50)) {
+    return true;   // no clock (offline farm): do not block irrigation on schedule alone
+  }
+  timeSynced = true;
+  int hr = timeinfo.tm_hour;
+  bool morningWindow = (hr >= MORNING_START_HOUR && hr < MORNING_END_HOUR);
+  bool eveningWindow = (hr >= EVENING_START_HOUR && hr < EVENING_END_HOUR);
+  return (morningWindow || eveningWindow);
+}
+
+// [SAFETY UPDATE] Reset the daily cycle counter at local midnight, or every
+// 24 h of uptime when the clock has never synced.
+void updateDailyCounter(unsigned long now) {
+  struct tm timeinfo;
+  if (clockValid() && getLocalTime(&timeinfo, 50)) {
+    int32_t dayKey = (int32_t)(timeinfo.tm_year + 1900) * 1000 + timeinfo.tm_yday;
+    if (dayKey != rtcDayKey) {
+      rtcDayKey = dayKey;
+      rtcCyclesToday = 0;
+    }
+  } else if (now - capWindowStart >= DAY_MS) {
+    capWindowStart = now;
+    rtcCyclesToday = 0;
+  }
+}
+
+// Measures initial boot latency using NTP timestamp vs Firebase server timestamp
+void measureInitialCloudLatency() {
+  if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return;
+
+  uint64_t mcuSendEpochMs = getEpochMillis();
+  unsigned long tStartMs = millis();
+
+  if (Firebase.RTDB.setTimestamp(&fbdo, FIREBASE_BENCH_PATH)) {
+    unsigned long tEndMs = millis();
+    bootCloudLatencyMs = tEndMs - tStartMs;
+    lastCloudLatencyMs = bootCloudLatencyMs;
+
+    uint64_t firebaseServerEpochMs = fbdo.to<uint64_t>();
+    // One-way trip is roughly half of RTT; compare MCU timestamp + RTT/2 against server timestamp
+    long oneWayEstMs = (long)(bootCloudLatencyMs / 2);
+    clockSkewMs = (long)((int64_t)firebaseServerEpochMs - (int64_t)(mcuSendEpochMs + oneWayEstMs));
+
+    Serial.println("\n--- BOOT CLOUD LATENCY BENCHMARK ---");
+    Serial.printf("MCU Send Timestamp    : %llu ms (%s)\n", mcuSendEpochMs, getIsoTimestamp().c_str());
+    Serial.printf("Firebase Server Stamp : %llu ms\n", firebaseServerEpochMs);
+    Serial.printf("Cloud Round-Trip (RTT): %lu ms (Est. One-Way: %ld ms)\n", bootCloudLatencyMs, oneWayEstMs);
+    Serial.printf("NTP vs Server Offset  : %ld ms\n", clockSkewMs);
+  } else {
+    Serial.printf("Boot Latency Check Failed: %s\n", fbdo.errorReason().c_str());
+  }
+}
+
+// ==========================================
+// 7b. [SAFETY UPDATE] OFFLINE LOG BUFFER
+// ==========================================
+void enqueueRecord(const LogRecord& rec) {
+  if (logCount == LOG_BUFFER_SIZE) {          // full: drop the oldest record
+    logHead = (logHead + 1) % LOG_BUFFER_SIZE;
+    logCount--;
+    logDropped++;
+  }
+  int tail = (logHead + logCount) % LOG_BUFFER_SIZE;
+  logBuffer[tail] = rec;
+  logCount++;
+}
+
+// Writes a number, or null (field removed in RTDB) when the value is missing
+void setNumberOrNull(FirebaseJson& json, const char* path, float value, float scale) {
+  if (isnan(value)) {
+    json.set(path);
+  } else {
+    json.set(path, round(value * scale) / scale);
+  }
+}
+
+void buildRecordJson(const LogRecord& r, FirebaseJson& json, bool systemHasError) {
+  json.set("timestamp_iso", isoFromEpochMs(r.epochMs));
+  json.set("timestamp_epoch_ms", (double)r.epochMs);
+  json.set("uptime_s", (int)r.uptimeS);
+  json.set("server_timestamp/.sv", "timestamp"); // time Firebase received it
+  // true when the record waited in the offline buffer before upload
+  json.set("buffered", (millis() / 1000UL) > r.uptimeS + 60UL);
+
+  setNumberOrNull(json, "environment/temperature_c", r.tempC, 100.0f);
+  setNumberOrNull(json, "environment/humidity_percent", r.humPct, 10.0f);
+  setNumberOrNull(json, "environment/pressure_hpa", r.pressHpa, 100.0f);
+  if (r.rainPct >= 0) json.set("environment/rain_percent", (int)r.rainPct);
+  else                json.set("environment/rain_percent");
+
+  if (r.soilPct >= 0) json.set("soil/moisture_percent", (int)r.soilPct);
+  else                json.set("soil/moisture_percent");
+  if (r.flags & FLAG_NPK_OK) {
+    json.set("soil/nitrogen_mgkg", (int)r.n);
+    json.set("soil/phosphorus_mgkg", (int)r.p);
+    json.set("soil/potassium_mgkg", (int)r.k);
+  } else {
+    json.set("soil/nitrogen_mgkg");
+    json.set("soil/phosphorus_mgkg");
+    json.set("soil/potassium_mgkg");
+  }
+
+  json.set("valve/is_open", (bool)(r.flags & FLAG_VALVE_OPEN));
+  json.set("valve/status_reason", String(r.valveReason));
+  json.set("valve/irrigation_lockout", (bool)(r.flags & FLAG_LOCKOUT));
+  json.set("valve/cycles_today", (int)rtcCyclesToday);
+
+  json.set("latency/boot_cloud_rtt_ms", (int)bootCloudLatencyMs);
+  json.set("latency/last_cloud_rtt_ms", (int)lastCloudLatencyMs);
+  json.set("latency/local_mcu_to_valve_us", (int)lastLocalValveLatUs);
+
+  json.set("health/green_lamp", "ON");
+  json.set("health/red_lamp", (r.flags & FLAG_ERROR) ? "ON" : "OFF");
+  json.set("health/wifi_ok", WiFi.status() == WL_CONNECTED);
+  json.set("health/bmp180_ok", (bool)(r.flags & FLAG_BMP_OK));
+  json.set("health/dht_ok", (bool)(r.flags & FLAG_DHT_OK));
+  json.set("health/npk_ok", (bool)(r.flags & FLAG_NPK_OK));
+  json.set("health/soil_sensor_ok", (bool)(r.flags & FLAG_SOIL_OK));
+  json.set("health/rain_sensor_ok", (bool)(r.flags & FLAG_RAIN_OK));
+  json.set("health/reset_reason", resetReasonText(resetReason));
+  json.set("health/valve_open_at_reset", valveWasOpenAtReset);
+  json.set("health/buffered_records", logCount);
+  json.set("health/dropped_records", (int)logDropped);
+  (void)systemHasError;
+}
+
+// Uploads up to maxRecords from the backlog, oldest first. Returns false on an upload error.
+bool flushLogBuffer(int maxRecords, bool systemHasError) {
+  int sent = 0;
+  while (logCount > 0 && sent < maxRecords) {
+    esp_task_wdt_reset();
+    FirebaseJson json;
+    buildRecordJson(logBuffer[logHead], json, systemHasError);
+    if (!Firebase.RTDB.pushJSON(&fbdo, FIREBASE_LOGS_PATH, &json)) {
+      Serial.printf("Firebase Backlog: upload failed (%s), %d records kept\n",
+                    fbdo.errorReason().c_str(), logCount);
+      return false;
+    }
+    logHead = (logHead + 1) % LOG_BUFFER_SIZE;
+    logCount--;
+    sent++;
+  }
+  if (sent > 0) {
+    Serial.printf("Firebase Backlog: uploaded %d record(s), %d remaining\n", sent, logCount);
+  }
+  return true;
+}
+
+// ==========================================
+// 8. SETUP
+// ==========================================
+void setup() {
+  // Safe Boot: Valve OFF, Green Lamp ON immediately, Red Lamp OFF
+  pinMode(RELAY_VALVE, OUTPUT); digitalWrite(RELAY_VALVE, RELAY_OFF);
+  pinMode(RELAY_AUX, OUTPUT);   digitalWrite(RELAY_AUX, RELAY_OFF);
+  pinMode(LAMP_GREEN, OUTPUT);  digitalWrite(LAMP_GREEN, RELAY_ON);
+  pinMode(LAMP_RED, OUTPUT);    digitalWrite(LAMP_RED, RELAY_OFF);
+
+  Serial.begin(115200);
+  setupWatchdog();
+
+  // [SAFETY UPDATE] Why did we boot? A watchdog/crash/brownout reset means the
+  // valve may have been switched mid-cycle (brownout often = solenoid inrush).
+  resetReason = esp_reset_reason();
+  if (rtcMagic != RTC_STATE_MAGIC || resetReason == ESP_RST_POWERON) {
+    rtcMagic       = RTC_STATE_MAGIC;
+    rtcCyclesToday = 0;
+    rtcDayKey      = -1;
+    rtcValveOpen   = 0;
+  }
+  valveWasOpenAtReset = (rtcValveOpen == 1);
+  rtcValveOpen = 0;
+  abnormalReset = isAbnormalReset(resetReason);
+  Serial.printf("\nReset reason    : %s%s\n", resetReasonText(resetReason),
+                valveWasOpenAtReset ? " (valve was OPEN at reset)" : "");
+
+  // RS485 NPK Setup
+  pinMode(MAX485_DE_RE, OUTPUT);
+  digitalWrite(MAX485_DE_RE, LOW);
+  Serial2.begin(9600, SERIAL_8N1, RX2_PIN, TX2_PIN);
+  node.begin(1, Serial2);
+  node.preTransmission(preTransmission);
+  node.postTransmission(postTransmission);
+
+  // DHT & BMP180 Setup
+  dht.begin();
+  delay(1500);
+  Wire.begin(I2C_SDA, I2C_SCL);
+
+  int retries = 0;
+  while (!bmp.begin() && retries < 5) {
+    retries++;
+    delay(500);
+  }
+  bmpConnected = (retries < 5);
+
+  // WiFi & NTP Sync
+  Serial.print("Connecting to WiFi");
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  int wifiAttempts = 0;
+  while (WiFi.status() != WL_CONNECTED && wifiAttempts < 25) {
+    esp_task_wdt_reset();
+    delay(500);
+    Serial.print(".");
+    wifiAttempts++;
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("Syncing NTP Clock...");
+    if (syncNtpTime()) {
+      Serial.println(" OK -> " + getIsoTimestamp());
+    } else {
+      Serial.println(" Warning: NTP timeout, will retry in loop");
+    }
+  }
+
+  // Firebase Setup using Database Secret
+  config.database_url = DATABASE_URL;
+  config.signer.tokens.legacy_token = DATABASE_SECRET;
+  // [SAFETY UPDATE] Bound how long a cloud call may block the control loop
+  config.timeout.socketConnection = 10 * 1000;
+  config.timeout.serverResponse   = 10 * 1000;
+
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+  firebaseReady = true;
+
+  // Measure initial cloud latency right at startup
+  esp_task_wdt_reset();
+  measureInitialCloudLatency();
+
+  lastSensorMillis = millis() - SENSOR_CHECK_INTERVAL;
+  lastCloudMillis  = millis() - CLOUD_SYNC_INTERVAL;
+  capWindowStart   = millis();
+
+  // [SAFETY UPDATE] After an abnormal reset, start with a soak cooldown so a
+  // reboot loop (e.g. brownout every time the valve opens) cannot keep
+  // re-opening the valve every few seconds.
+  if (abnormalReset) {
+    valveClosedAt = millis();
+    valveReason = "Standby (Restart hold after abnormal reset)";
+  }
+
+  Serial.println("\n--- AGRI-TWIN IRRIGATION NODE ONLINE ---");
+}
+
+// ==========================================
+// 9. MAIN LOOP
+// ==========================================
+void loop() {
+  esp_task_wdt_reset();   // [SAFETY UPDATE] prove the loop is alive
+  unsigned long now = millis();
+
+  // [SAFETY UPDATE] Rate-limited reconnects (no longer on every loop pass)
+  if (WiFi.status() != WL_CONNECTED) {
+    if (now - lastWifiRetryMillis >= WIFI_RETRY_INTERVAL_MS) {
+      lastWifiRetryMillis = now;
+      WiFi.reconnect();
+    }
+  } else if (!timeSynced && now - lastNtpRetryMillis >= NTP_RETRY_INTERVAL_MS) {
+    lastNtpRetryMillis = now;
+    syncNtpTime(2);
+  }
+
+  // Fast safety check for exact run-time cutoff
+  if (valveOpen && (now - valveOpenedAt >= VALVE_RUN_DURATION_MS)) {
+    uint32_t cutoffStartUs = micros();
+    closeValve("Timer Complete (3-min cycle finished)", cutoffStartUs);
+    Serial.printf("Solenoid Valve  : CLOSED -> 3-min timer done (Local Latency: %lu us)\n", lastLocalValveLatUs);
+  }
+
+  // Run sensor sampling, filtering, and local valve decision every 30 seconds
+  if (now - lastSensorMillis < SENSOR_CHECK_INTERVAL) {
+    return;
+  }
+  lastSensorMillis = now;
+
+  Serial.println("\n==================================================");
+  bool systemHasError = false;
+
+  // --- 1. CHECK WIFI CONNECTIVITY ---
+  bool wifiConnected = (WiFi.status() == WL_CONNECTED);
+  if (!wifiConnected) {
+    Serial.println("WiFi Status     : ERROR (Disconnected)");
+    systemHasError = true;
+  } else {
+    Serial.printf("WiFi Status     : Connected | Time: %s\n", getIsoTimestamp().c_str());
+  }
+
+  // --- 2. COLLECT & FILTER SENSOR SAMPLES (5x OVERSAMPLING) ---
+  float rainSamples[FILTER_SAMPLES];
+  float soilSamples[FILTER_SAMPLES];
+  float bmpTempSamples[FILTER_SAMPLES];
+  float bmpPressSamples[FILTER_SAMPLES];
+
+  if (!bmpConnected) {
+    bmpConnected = bmp.begin();
+  }
+
+  for (int i = 0; i < FILTER_SAMPLES; i++) {
+    rainSamples[i] = analogRead(RAIN_PIN);
+    soilSamples[i] = analogRead(SOIL_PIN);
+    if (bmpConnected) {
+      bmpTempSamples[i]  = bmp.readTemperature();
+      bmpPressSamples[i] = bmp.readPressure() / 100.0F;
+    }
+    delay(40);
+  }
+
+  int  rainRaw     = (int)trimmedMean(rainSamples, FILTER_SAMPLES);
+  // Dry LM393 boards legitimately read 4095, so only a low rail / noise is a fault
+  bool rainOk      = adcBatchValid(rainSamples, FILTER_SAMPLES, false);
+  int  rainPercent = constrain(map(rainRaw, 4095, 0, 0, 100), 0, 100);
+
+  int  soilRaw     = (int)trimmedMean(soilSamples, FILTER_SAMPLES);
+  bool soilOk      = adcBatchValid(soilSamples, FILTER_SAMPLES, true);
+  int  soilPercent = constrain(map(soilRaw, SOIL_RAW_DRY, SOIL_RAW_WET, 0, 100), 0, 100);
+  if (soilOk) {
+    lastSoilPercent = soilPercent;
+  }
+
+  float ambientTemp = NAN;
+  float bmpPressHpa = NAN;
+  if (bmpConnected) {
+    ambientTemp = trimmedMean(bmpTempSamples, FILTER_SAMPLES);
+    bmpPressHpa = trimmedMean(bmpPressSamples, FILTER_SAMPLES);
+    Serial.printf("BMP180 Filtered : Temp=%.2f °C | Pressure=%.2f hPa\n", ambientTemp, bmpPressHpa);
+  } else {
+    Serial.println("BMP180 Sensor   : ERROR (Not responding)");
+    systemHasError = true;
+  }
+
+  float hum = dht.readHumidity();
+  float dhtTemp = dht.readTemperature();
+  bool dhtOk = (!isnan(hum) && hum >= 0.0 && hum <= 100.0);
+  if (!dhtOk) {
+    hum = NAN;
+  }
+
+  // [SAFETY UPDATE] Never pass NaN/implausible temperature into decisions or JSON
+  float finalTemp = bmpConnected ? ambientTemp : dhtTemp;
+  bool tempOk = (!isnan(finalTemp) && finalTemp > -10.0 && finalTemp < 70.0);
+  if (!tempOk) {
+    finalTemp = NAN;
+  }
+
+  if (!dhtOk) {
+    Serial.println("DHT Sensor      : ERROR (Read failed)");
+    systemHasError = true;
+  } else {
+    Serial.printf("DHT Filtered    : Temp=%.2f °C | Humidity=%.1f %%\n", finalTemp, hum);
+  }
+
+  uint16_t raw_n = 0, raw_p = 0, raw_k = 0;
+  uint16_t n = 0, p = 0, k = 0;
+  bool npkOk = false;
+
+  for (int attempt = 0; attempt < 3; attempt++) {
+    uint8_t res = node.readHoldingRegisters(0x001E, 3);
+    if (res == node.ku8MBSuccess) {
+      raw_n = node.getResponseBuffer(0);
+      raw_p = node.getResponseBuffer(1);
+      raw_k = node.getResponseBuffer(2);
+
+      n = (raw_n > N_OFFSET) ? ((raw_n - N_OFFSET) * N_SCALE) : 0;
+      p = (raw_p > P_OFFSET) ? ((raw_p - P_OFFSET) * P_SCALE) : 0;
+      k = (raw_k > K_OFFSET) ? ((raw_k - K_OFFSET) * K_SCALE) : 0;
+      npkOk = true;
+      break;
+    }
+    delay(100);
+  }
+
+  if (npkOk) {
+    Serial.printf("NPK Filtered    : N=%u mg/kg | P=%u mg/kg | K=%u mg/kg\n", n, p, k);
+  } else {
+    Serial.println("NPK Sensor      : ERROR (RS485 Timeout)");
+    systemHasError = true;
+  }
+
+  Serial.printf("Rain & Soil     : Rain=%d%% (Raw %d)%s | Soil=%d%% (Raw %d)%s\n",
+                rainPercent, rainRaw, rainOk ? "" : " FAULT",
+                soilPercent, soilRaw, soilOk ? "" : " FAULT");
+  if (!soilOk) {
+    Serial.println("Soil Sensor     : ERROR (open wire / short / floating input) -> auto irrigation blocked");
+    systemHasError = true;
+  }
+  if (!rainOk) {
+    Serial.println("Rain Sensor     : ERROR (short / floating input) -> rain block ignored");
+    systemHasError = true;
+  }
+
+  // --- 3. [SAFETY UPDATE] IRRIGATION SAFETY BOOKKEEPING ---
+  int effectiveDryThreshold = (tempOk && finalTemp >= TEMP_HEATWAVE_BOOST)
+                                ? (SOIL_DRY_THRESHOLD + 5)
+                                : SOIL_DRY_THRESHOLD;
+
+  updateDailyCounter(now);
+
+  // Did the last dry-triggered cycle actually raise the soil moisture?
+  if (responsePending && !valveOpen && soilOk &&
+      (now - valveClosedAt >= RESPONSE_CHECK_DELAY_MS)) {
+    responsePending = false;
+    int rise = soilPercent - moistureAtOpen;
+    if (rise >= MIN_MOISTURE_RISE || soilPercent >= effectiveDryThreshold) {
+      noResponseCount = 0;
+    } else {
+      noResponseCount++;
+      Serial.printf("Irrigation Check: no moisture response (%d%% -> %d%%), strike %d/%d\n",
+                    moistureAtOpen, soilPercent, noResponseCount, MAX_NO_RESPONSE_CYCLES);
+      if (noResponseCount >= MAX_NO_RESPONSE_CYCLES && !irrigationLockout) {
+        irrigationLockout = true;
+        lockoutAt = now;
+        moistureAtLockout = soilPercent;
+      }
+    }
+  }
+
+  // Leave the lockout if moisture recovers by itself, or retry once after 6 h
+  if (irrigationLockout && soilOk &&
+      (soilPercent >= moistureAtLockout + MIN_MOISTURE_RISE || now - lockoutAt >= LOCKOUT_RETRY_MS)) {
+    irrigationLockout = false;
+    noResponseCount = MAX_NO_RESPONSE_CYCLES - 1;   // one more failed cycle re-locks
+    Serial.println("Irrigation Check: lockout cleared, allowing one test cycle");
+  }
+  if (irrigationLockout) {
+    systemHasError = true;
+  }
+
+  bool dailyCapReached = (rtcCyclesToday >= MAX_CYCLES_PER_DAY);
+  if (dailyCapReached) {
+    systemHasError = true;
+  }
+  if (abnormalReset && now < RESET_ALERT_MS) {
+    systemHasError = true;
+  }
+
+  // --- 4. LOCAL AUTONOMOUS SOLENOID VALVE LOGIC + LATENCY TIMER ---
+  uint32_t decisionStartUs = micros(); // Start local MCU-to-valve latency stopwatch
+
+  bool isRaining       = (rainOk && rainPercent >= RAIN_STOP_THRESHOLD);
+  bool isSoilSaturated = (soilOk && soilPercent >= SOIL_WET_LIMIT);
+  bool isHumidityHigh  = (dhtOk && hum >= HUMIDITY_HIGH_LIMIT);
+  bool isNpkLow        = (npkOk && (n < N_MIN_THRESHOLD || p < P_MIN_THRESHOLD || k < K_MIN_THRESHOLD));
+  bool isSoilDry       = (soilOk && soilPercent < effectiveDryThreshold);
+  bool isCriticalDry   = (soilOk && soilPercent < SOIL_CRITICAL_DRY);
+
+  if (!soilOk) {
+    // Fail safe: with no trustworthy moisture reading, never water automatically
+    closeValve("Blocked: Soil sensor fault (check probe wiring)", decisionStartUs);
+  } else if (isSoilSaturated) {
+    closeValve("Blocked: Soil moisture sufficient", decisionStartUs);
+  } else if (irrigationLockout) {
+    closeValve("Blocked: No moisture response (check water supply / pipe / probe position)", decisionStartUs);
+  } else if (isRaining && !isCriticalDry) {
+    closeValve("Blocked: Rain detected", decisionStartUs);
+  } else if (isHumidityHigh && !isCriticalDry) {
+    closeValve("Blocked: High air humidity (>=85%)", decisionStartUs);
+  } else if (valveOpen) {
+    if (now - valveOpenedAt >= VALVE_RUN_DURATION_MS) {
+      closeValve("Timer Complete (3-min cycle)", decisionStartUs);
+    } else {
+      unsigned long remainingSec = (VALVE_RUN_DURATION_MS - (now - valveOpenedAt)) / 1000;
+      valveReason = "Irrigating (" + String(remainingSec) + "s remaining)";
+    }
+  } else {
+    bool inCooldown = (valveClosedAt > 0) && (now - valveClosedAt < VALVE_COOLDOWN_MS);
+    bool allowedTime = isWithinWateringHours();
+
+    if (inCooldown) {
+      unsigned long waitMin = (VALVE_COOLDOWN_MS - (now - valveClosedAt)) / 60000;
+      valveReason = "Standby (Soak cooldown: " + String(waitMin) + "m left)";
+    } else if (dailyCapReached) {
+      valveReason = "Standby (Daily limit of " + String(MAX_CYCLES_PER_DAY) + " cycles reached)";
+    } else if (isCriticalDry) {
+      openValve("Active: CRITICAL dry soil (<" + String(SOIL_CRITICAL_DRY) + "%) - drought protection",
+                decisionStartUs, true);
+    } else if (!allowedTime) {
+      valveReason = "Standby (Outside scheduled watering window)";
+    } else if (isSoilDry) {
+      openValve("Active: Low soil moisture (<" + String(effectiveDryThreshold) + "%)", decisionStartUs, true);
+    } else if (isNpkLow && soilPercent < SOIL_NPK_MAX_MOISTURE) {
+      openValve("Active: Low NPK detected (nutrient dissolving cycle)", decisionStartUs, false);
+    } else {
+      valveReason = "Standby (Conditions optimal)";
+    }
+  }
+
+  // Record evaluation latency even when state remains steady
+  uint32_t evalLatencyUs = micros() - decisionStartUs;
+  if (lastLocalValveLatUs == 0) {
+    lastLocalValveLatUs = evalLatencyUs;
+  }
+
+  Serial.print("Solenoid Valve  : ");
+  Serial.print(valveOpen ? "OPEN -> " : "CLOSED -> ");
+  Serial.println(valveReason);
+  Serial.printf("Irrigation Today: %lu/%lu cycles | Lockout: %s\n",
+                (unsigned long)rtcCyclesToday, (unsigned long)MAX_CYCLES_PER_DAY,
+                irrigationLockout ? "YES" : "no");
+  Serial.printf("Local Latency   : MCU Logic->GPIO = %lu us (Eval: %lu us)\n",
+                lastLocalValveLatUs, evalLatencyUs);
+
+  // --- 5. FIREBASE CLOUD SYNC (EVERY 15 MINUTES, BUFFERED WHEN OFFLINE) ---
+  bool online = wifiConnected && firebaseReady && Firebase.ready();
+
+  if (now - lastCloudMillis >= CLOUD_SYNC_INTERVAL) {
+    lastCloudMillis = now;
+
+    // Every 15-min record goes into the buffer first, so nothing is lost offline
+    LogRecord rec;
+    rec.epochMs  = clockValid() ? getEpochMillis() : 0;
+    rec.uptimeS  = now / 1000UL;
+    rec.tempC    = finalTemp;
+    rec.humPct   = hum;
+    rec.pressHpa = bmpPressHpa;
+    rec.rainPct  = rainOk ? rainPercent : -1;
+    rec.soilPct  = soilOk ? soilPercent : -1;
+    rec.n = n; rec.p = p; rec.k = k;
+    rec.flags = (valveOpen ? FLAG_VALVE_OPEN : 0) | (dhtOk ? FLAG_DHT_OK : 0) |
+                (bmpConnected ? FLAG_BMP_OK : 0) | (npkOk ? FLAG_NPK_OK : 0) |
+                (soilOk ? FLAG_SOIL_OK : 0) | (rainOk ? FLAG_RAIN_OK : 0) |
+                (irrigationLockout ? FLAG_LOCKOUT : 0) | (systemHasError ? FLAG_ERROR : 0);
+    strncpy(rec.valveReason, valveReason.c_str(), sizeof(rec.valveReason) - 1);
+    rec.valveReason[sizeof(rec.valveReason) - 1] = '\0';
+    enqueueRecord(rec);
+
+    if (online) {
+      esp_task_wdt_reset();
+      FirebaseJson latest;
+      buildRecordJson(rec, latest, systemHasError);
+
+      unsigned long syncStartMs = millis();
+      bool latestSaved = Firebase.RTDB.setJSON(&fbdo, FIREBASE_LATEST_PATH, &latest);
+      unsigned long syncMs = millis() - syncStartMs;
+      bool logsSaved = flushLogBuffer(valveOpen ? 1 : FLUSH_PER_PASS, systemHasError);
+
+      if (latestSaved && logsSaved) {
+        firebaseOk = true;
+        lastCloudLatencyMs = syncMs;
+        Serial.printf("Firebase Cloud  : Saved latest at %s (Sync Latency: %lu ms)\n",
+                      isoFromEpochMs(rec.epochMs).c_str(), lastCloudLatencyMs);
+      } else {
+        firebaseOk = false;
+        Serial.print("Firebase Cloud  : ERROR - ");
+        Serial.println(fbdo.errorReason());
+      }
+    } else {
+      firebaseOk = false;
+      Serial.printf("Firebase Cloud  : OFFLINE - record buffered (%d/%d)\n", logCount, LOG_BUFFER_SIZE);
+    }
+  } else if (online && logCount > 0 && !valveOpen) {
+    // Drain the backlog a few records at a time after reconnecting
+    firebaseOk = flushLogBuffer(FLUSH_PER_PASS, systemHasError);
+  }
+
+  if (!firebaseOk) {
+    systemHasError = true;
+  }
+
+  // --- 6. UPDATE 220V INDICATOR LAMPS ---
+  updateStatusLamps(systemHasError);
+  Serial.printf("Indicator Lamps : GREEN = ON | RED = %s\n", systemHasError ? "ON (Fault!)" : "OFF (Normal)");
+}
