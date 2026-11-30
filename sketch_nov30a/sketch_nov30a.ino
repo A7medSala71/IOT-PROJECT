@@ -53,11 +53,12 @@
 #define FIREBASE_LOGS_PATH    "/fields/field_1/logs"
 #define FIREBASE_BENCH_PATH   "/fields/field_1/latency_benchmark"
 
-// NTP Time Config (Egypt Standard Time = UTC+2 -> 7200 sec)
+// NTP Time Config. Egypt: UTC+2 (EET), summer time UTC+3 (EEST) from the
+// last Friday of April 00:00 to the last Thursday of October 24:00.
+// The POSIX TZ rule switches automatically; timestamps carry the right offset.
 const char* NTP_SERVER_1    = "pool.ntp.org";
 const char* NTP_SERVER_2    = "time.google.com";
-const long  GMT_OFFSET_SEC  = 7200;
-const int   DAYLIGHT_OFFSET = 0;
+const char* TZ_EGYPT        = "EET-2EEST,M4.5.5/0,M10.5.4/24";
 
 // ==========================================
 // 2. PIN ASSIGNMENTS
@@ -102,28 +103,63 @@ const unsigned long SENSOR_STALE_MS        = 90000UL;  // no sensor data this lo
 const uint16_t N_OFFSET = 37, P_OFFSET = 52, K_OFFSET = 104;
 const float N_SCALE = 5.0, P_SCALE = 2.5, K_SCALE = 6.67;
 
-// Soil probe calibration (raw ADC counts). Measure in dry soil and in
-// saturated soil, then update. The dry endpoint must end up BELOW
-// ADC_RAIL_HIGH, otherwise "very dry" cannot be told apart from a cut wire.
-const int   SOIL_RAW_DRY            = 4095;
-const int   SOIL_RAW_WET            = 1500;
+// Soil probe calibration (raw ADC counts).
+// >>> CALIBRATE ON SITE: bury the probe in the greenhouse soil, read the raw
+//     value when the soil is dry (wilting) and right after a full watering
+//     (field capacity), and put those numbers here. <<<
+// The dry endpoint must stay BELOW ADC_RAIL_HIGH (4090): a reading of 4095
+// is what an unplugged probe gives, so it is treated as a sensor fault.
+const int   SOIL_RAW_DRY            = 3800;  // placeholder until calibrated
+const int   SOIL_RAW_WET            = 1500;  // placeholder until calibrated
 
+// Thresholds in % of the calibrated range (0% = dry endpoint, 100% = wet).
+// Zucchini need steady root-zone moisture: drought stress raises
+// cucurbitacin (toxic squash) risk, so the logic avoids long dry periods.
 const int   SOIL_DRY_THRESHOLD      = 35;   // Irrigate if soil moisture < 35%
 const int   SOIL_WET_LIMIT          = 75;   // Stop/block irrigation if soil moisture >= 75%
-const int   SOIL_NPK_MAX_MOISTURE   = 55;   // Allow NPK-triggered watering only if soil < 55%
-const int   RAIN_STOP_THRESHOLD     = 35;   // Stop/block irrigation if rain wetness >= 35%
-const float HUMIDITY_HIGH_LIMIT     = 85.0; // Block irrigation if air humidity >= 85%
 const float TEMP_HEATWAVE_BOOST     = 35.0; // Raise dry threshold during extreme heat
 
+// Greenhouse: rain does not reach the crop, so the LM393 is used only as a
+// water-ingress / leak alert (roof leak, burst pipe, flooding), never to
+// block irrigation.
+const int   WATER_INGRESS_THRESHOLD = 35;   // wetness >= 35% -> ingress alert
+
+// NPK: low nutrients need fertiliser, not water (extra water leaches them).
+// Low values raise a dashboard alert only.
 const uint16_t N_MIN_THRESHOLD      = 30;
 const uint16_t P_MIN_THRESHOLD      = 15;
 const uint16_t K_MIN_THRESHOLD      = 60;
 
+// Powdery-mildew risk (rule-based placeholder until the G3 edge-ML model).
+// Powdery mildew does not need wet leaves; warm air with high humidity
+// favours it. Humidity no longer blocks drip irrigation (that caused
+// drought stress); it feeds this disease warning instead.
+// Note: DHT11 is only +/-5 %RH; a DHT22/SHT31 is recommended for this model.
+const float MILDEW_RH_MIN           = 85.0;  // %RH favourable for infection
+const float MILDEW_TEMP_MIN         = 20.0;  // deg C favourable range
+const float MILDEW_TEMP_MAX         = 30.0;
+const float MILDEW_MEDIUM_HOURS     = 3.0;   // favourable hours in the window -> MEDIUM
+const float MILDEW_HIGH_HOURS       = 6.0;   // favourable hours in the window -> HIGH
+const float MILDEW_WINDOW_HOURS     = 24.0;  // rolling window (exponential decay)
+
 const unsigned long VALVE_RUN_DURATION_MS = 180000UL;  // 3 min per cycle
 const unsigned long VALVE_COOLDOWN_MS     = 1800000UL; // 30 min soak between cycles
 
+// Daily water limit, worked out from the drip line instead of a bare count.
+// >>> SET FROM SITE: measure the dripper flow and choose the max water per
+//     plant per day for the crop stage / season. <<<
+const float DRIPPER_FLOW_LPH            = 2.0;  // litres per hour per dripper (placeholder)
+const float DRIPPERS_PER_PLANT          = 1.0;  // placeholder
+const float MAX_LITERS_PER_PLANT_PER_DAY = 3.0; // placeholder upper safety limit
+const float LITERS_PER_PLANT_PER_CYCLE  =
+    DRIPPER_FLOW_LPH * DRIPPERS_PER_PLANT * (VALVE_RUN_DURATION_MS / 3600000.0f);
+
+// Greenhouse watering windows. Morning and evening as before; the midday
+// window opens only on hot days, when plants need water most.
 const int MORNING_START_HOUR = 5,  MORNING_END_HOUR = 10; // 05:00 - 10:00
+const int MIDDAY_START_HOUR  = 10, MIDDAY_END_HOUR  = 17; // 10:00 - 17:00 (hot days only)
 const int EVENING_START_HOUR = 17, EVENING_END_HOUR = 22; // 17:00 - 22:00
+const float MIDDAY_MIN_TEMP_C = 30.0;                     // open midday window at >= 30 C
 
 // ==========================================
 // 4b. FAULT-HANDLING SETTINGS
@@ -134,6 +170,8 @@ const unsigned long WIFI_RETRY_INTERVAL_MS = 30000UL;
 const int ADC_RAIL_LOW   = 20;    // pinned at 0 V   -> shorted / unpowered sensor
 const int ADC_RAIL_HIGH  = 4090;  // pinned at 3.3 V -> open wire / unplugged probe
 const int ADC_MAX_SPREAD = 400;   // 5 samples spread wider than this -> floating input
+static_assert(SOIL_RAW_DRY < ADC_RAIL_HIGH,
+              "SOIL_RAW_DRY must be below ADC_RAIL_HIGH, or dry soil reads as an open wire");
 
 const int SOIL_CRITICAL_DRY = 20; // below this, water despite humidity/rain/time window
 
@@ -143,7 +181,9 @@ const unsigned long MIN_RUN_FOR_RESPONSE_CHECK_MS = 60000UL;    // ignore cycles
 const int           MAX_NO_RESPONSE_CYCLES        = 3;          // then lock irrigation out
 const unsigned long LOCKOUT_RETRY_MS              = 21600000UL; // one test cycle after 6 h
 
-const uint32_t      MAX_CYCLES_PER_DAY = 10;                    // 10 x 3 min = 30 min/day
+// Whole cycles that fit in the daily water limit (rounded down, never over)
+const uint32_t      MAX_CYCLES_PER_DAY =
+    (uint32_t)(MAX_LITERS_PER_PLANT_PER_DAY / LITERS_PER_PLANT_PER_CYCLE + 0.001f);
 const unsigned long DAY_MS             = 86400000UL;
 
 const int LOG_BUFFER_SIZE = 96;   // 24 h of 15-min records while offline
@@ -210,6 +250,9 @@ struct LogRecord {
   int16_t  soilPct;          // -1 when the sensor is faulty
   uint16_t n, p, k;
   uint8_t  flags;
+  uint8_t  alerts;           // ALERT_* bits
+  float    mildewHours;      // decayed favourable hours (risk score)
+  float    waterLitersToday; // per plant
   uint16_t cyclesToday;
   uint32_t localValveLatUs;
   char     valveReason[72];
@@ -328,7 +371,8 @@ uint64_t getEpochMillis() {
   return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000ULL);
 }
 
-// ISO-8601 local timestamp, e.g. "2026-11-30T21:00:00+02:00"
+// ISO-8601 local timestamp, e.g. "2026-11-30T21:00:00+02:00" (winter)
+// or "2026-07-01T21:00:00+03:00" (summer time)
 String isoFromEpochMs(uint64_t epochMs) {
   if (epochMs == 0) {
     return "1970-01-01T00:00:00+00:00";
@@ -336,8 +380,14 @@ String isoFromEpochMs(uint64_t epochMs) {
   time_t t = (time_t)(epochMs / 1000ULL);
   struct tm timeinfo;
   localtime_r(&t, &timeinfo);
-  char buf[30];
-  strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S+02:00", &timeinfo);
+  char buf[32];
+  size_t len = strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S%z", &timeinfo);  // ...+0300
+  if (len >= 5 && len + 1 < sizeof(buf)) {   // ISO-8601 wants +03:00
+    buf[len + 1] = '\0';
+    buf[len]     = buf[len - 1];
+    buf[len - 1] = buf[len - 2];
+    buf[len - 2] = ':';
+  }
   return String(buf);
 }
 
@@ -423,15 +473,16 @@ void closeValveLocked(const String& reason, uint32_t decisionStartUs) {
   valveReason = reason;
 }
 
-bool isWithinWateringHours() {
+bool isWithinWateringHours(bool hotDay) {
   struct tm timeinfo;
   if (!localTimeNow(&timeinfo)) {
     return true;   // no clock (offline farm): do not block irrigation on schedule alone
   }
   int hr = timeinfo.tm_hour;
   bool morningWindow = (hr >= MORNING_START_HOUR && hr < MORNING_END_HOUR);
+  bool middayWindow  = hotDay && (hr >= MIDDAY_START_HOUR && hr < MIDDAY_END_HOUR);
   bool eveningWindow = (hr >= EVENING_START_HOUR && hr < EVENING_END_HOUR);
-  return (morningWindow || eveningWindow);
+  return (morningWindow || middayWindow || eveningWindow);
 }
 
 // =====================================================================
@@ -593,6 +644,41 @@ int           moistureAtLockout = 0;
 unsigned long capWindowStart    = 0;
 uint32_t      recordSeq         = 0;
 
+// Alerts for the farmer (dashboard + Serial). Separate from the red lamp,
+// which shows equipment faults.
+#define ALERT_NPK_LOW        0x01
+#define ALERT_WATER_INGRESS  0x02
+#define ALERT_MILDEW_MEDIUM  0x04
+#define ALERT_MILDEW_HIGH    0x08
+
+float         mildewFavourableHours = 0;   // decayed hours of favourable climate
+unsigned long lastMildewUpdateMs    = 0;
+uint8_t       activeAlerts          = 0;
+
+const char* mildewRiskText(uint8_t alerts) {
+  if (alerts & ALERT_MILDEW_HIGH)   return "HIGH";
+  if (alerts & ALERT_MILDEW_MEDIUM) return "MEDIUM";
+  return "LOW";
+}
+
+// Rule-based powdery-mildew risk plus nutrient and water-ingress alerts.
+void updateAlerts(const SensorSnapshot& s, uint32_t now) {
+  float dtHours = (lastMildewUpdateMs == 0) ? 0.0f : (now - lastMildewUpdateMs) / 3600000.0f;
+  lastMildewUpdateMs = now;
+  bool favourable = s.dhtOk && s.tempOk && s.hum >= MILDEW_RH_MIN &&
+                    s.tempC >= MILDEW_TEMP_MIN && s.tempC <= MILDEW_TEMP_MAX;
+  // Exponential decay keeps roughly the last MILDEW_WINDOW_HOURS of history
+  mildewFavourableHours = mildewFavourableHours * expf(-dtHours / MILDEW_WINDOW_HOURS) +
+                          (favourable ? dtHours : 0.0f);
+
+  uint8_t a = 0;
+  if (mildewFavourableHours >= MILDEW_HIGH_HOURS)        a |= ALERT_MILDEW_HIGH;
+  else if (mildewFavourableHours >= MILDEW_MEDIUM_HOURS) a |= ALERT_MILDEW_MEDIUM;
+  if (s.npkOk && (s.n < N_MIN_THRESHOLD || s.p < P_MIN_THRESHOLD || s.k < K_MIN_THRESHOLD)) a |= ALERT_NPK_LOW;
+  if (s.rainOk && s.rainPercent >= WATER_INGRESS_THRESHOLD) a |= ALERT_WATER_INGRESS;
+  activeAlerts = a;
+}
+
 // Reset the daily cycle counter at local midnight, or every 24 h of uptime
 // when the clock has never synced. Caller holds valveMutex.
 void updateDailyCounterLocked(unsigned long now) {
@@ -667,12 +753,13 @@ void runIrrigationLogic(const SensorSnapshot& s, uint32_t now) {
   bool dailyCapReached = (rtcCyclesToday >= MAX_CYCLES_PER_DAY);
 
   uint32_t decisionStartUs = micros();
-  bool isRaining       = (s.rainOk && s.rainPercent >= RAIN_STOP_THRESHOLD);
+  // Rain/ingress, humidity and NPK no longer drive the valve in the
+  // greenhouse: they become alerts (see updateAlerts). Irrigation follows
+  // root-zone moisture, with safety limits.
   bool isSoilSaturated = (s.soilOk && s.soilPercent >= SOIL_WET_LIMIT);
-  bool isHumidityHigh  = (s.dhtOk && s.hum >= HUMIDITY_HIGH_LIMIT);
-  bool isNpkLow        = (s.npkOk && (s.n < N_MIN_THRESHOLD || s.p < P_MIN_THRESHOLD || s.k < K_MIN_THRESHOLD));
   bool isSoilDry       = (s.soilOk && s.soilPercent < effectiveDryThreshold);
   bool isCriticalDry   = (s.soilOk && s.soilPercent < SOIL_CRITICAL_DRY);
+  bool hotDay          = (s.tempOk && s.tempC >= MIDDAY_MIN_TEMP_C);
 
   if (!s.soilOk) {
     // Fail safe: with no trustworthy moisture reading, never water automatically
@@ -681,10 +768,6 @@ void runIrrigationLogic(const SensorSnapshot& s, uint32_t now) {
     closeValveLocked("Blocked: Soil moisture sufficient", decisionStartUs);
   } else if (irrigationLockout) {
     closeValveLocked("Blocked: No moisture response (check water supply / pipe / probe position)", decisionStartUs);
-  } else if (isRaining && !isCriticalDry) {
-    closeValveLocked("Blocked: Rain detected", decisionStartUs);
-  } else if (isHumidityHigh && !isCriticalDry) {
-    closeValveLocked("Blocked: High air humidity (>=85%)", decisionStartUs);
   } else if (valveOpen) {
     // The run-time cutoff itself is enforced by valveSafetyTask
     unsigned long elapsed = now - valveOpenedAt;
@@ -692,13 +775,13 @@ void runIrrigationLogic(const SensorSnapshot& s, uint32_t now) {
     valveReason = "Irrigating (" + String(remainingSec) + "s remaining)";
   } else {
     bool inCooldown  = (valveClosedAt > 0) && (now - valveClosedAt < VALVE_COOLDOWN_MS);
-    bool allowedTime = isWithinWateringHours();
+    bool allowedTime = isWithinWateringHours(hotDay);
 
     if (inCooldown) {
       unsigned long waitMin = (VALVE_COOLDOWN_MS - (now - valveClosedAt)) / 60000;
       valveReason = "Standby (Soak cooldown: " + String(waitMin) + "m left)";
     } else if (dailyCapReached) {
-      valveReason = "Standby (Daily limit of " + String(MAX_CYCLES_PER_DAY) + " cycles reached)";
+      valveReason = "Standby (Daily water limit " + String(MAX_LITERS_PER_PLANT_PER_DAY, 1) + " L/plant reached)";
     } else if (isCriticalDry) {
       openValveLocked("Active: CRITICAL dry soil (<" + String(SOIL_CRITICAL_DRY) + "%) - drought protection",
                       decisionStartUs, true);
@@ -706,8 +789,6 @@ void runIrrigationLogic(const SensorSnapshot& s, uint32_t now) {
       valveReason = "Standby (Outside scheduled watering window)";
     } else if (isSoilDry) {
       openValveLocked("Active: Low soil moisture (<" + String(effectiveDryThreshold) + "%)", decisionStartUs, true);
-    } else if (isNpkLow && s.soilPercent < SOIL_NPK_MAX_MOISTURE) {
-      openValveLocked("Active: Low NPK detected (nutrient dissolving cycle)", decisionStartUs, false);
     } else {
       valveReason = "Standby (Conditions optimal)";
     }
@@ -740,15 +821,21 @@ void runIrrigationLogic(const SensorSnapshot& s, uint32_t now) {
        s.rainPercent, s.rainRaw, s.rainOk ? "" : " FAULT",
        s.soilPercent, s.soilRaw, s.soilOk ? "" : " FAULT");
   if (!s.soilOk) logf("Soil Sensor     : ERROR (open wire / short / floating) -> auto irrigation blocked\n");
-  if (!s.rainOk) logf("Rain Sensor     : ERROR (short / floating) -> rain block ignored\n");
+  if (!s.rainOk) logf("Rain Sensor     : ERROR (short / floating) -> water-ingress alert unavailable\n");
   if (responseMsg) {
     logf("Irrigation Check: %s (%d%% -> %d%%), strike %d/%d\n",
          responseMsg, msgFrom, msgTo, noResponseCount, MAX_NO_RESPONSE_CYCLES);
   }
   if (lockoutCleared) logf("Irrigation Check: lockout cleared, allowing one test cycle\n");
   logf("Solenoid Valve  : %s -> %s\n", isOpenNow ? "OPEN" : "CLOSED", reasonNow.c_str());
-  logf("Irrigation Today: %lu/%lu cycles | Lockout: %s\n",
-       (unsigned long)cycles, (unsigned long)MAX_CYCLES_PER_DAY, irrigationLockout ? "YES" : "no");
+  logf("Irrigation Today: %lu/%lu cycles (%.2f / %.1f L per plant) | Lockout: %s\n",
+       (unsigned long)cycles, (unsigned long)MAX_CYCLES_PER_DAY,
+       cycles * LITERS_PER_PLANT_PER_CYCLE, MAX_LITERS_PER_PLANT_PER_DAY,
+       irrigationLockout ? "YES" : "no");
+  logf("Mildew Risk     : %s (%.1f favourable h, ~%.0f h window)%s%s\n",
+       mildewRiskText(activeAlerts), mildewFavourableHours, MILDEW_WINDOW_HOURS,
+       (activeAlerts & ALERT_NPK_LOW) ? " | ALERT: low NPK -> apply fertiliser" : "",
+       (activeAlerts & ALERT_WATER_INGRESS) ? " | ALERT: water ingress / leak" : "");
   logf("Local Latency   : MCU Logic->GPIO = %lu us (Eval: %lu us)\n",
        (unsigned long)lastLocalValveLatUs, (unsigned long)evalLatencyUs);
   logf("Indicator Lamps : GREEN = ON | RED = %s (faults 0x%03lx)\n",
@@ -775,6 +862,9 @@ LogRecord makeRecord(const SensorSnapshot& s, uint32_t now) {
   xSemaphoreGive(valveMutex);
   rec.valveReason[sizeof(rec.valveReason) - 1] = '\0';
 
+  rec.alerts = activeAlerts;
+  rec.mildewHours = mildewFavourableHours;
+  rec.waterLitersToday = rec.cyclesToday * LITERS_PER_PLANT_PER_CYCLE;
   rec.flags = (open ? FLAG_VALVE_OPEN : 0) | (s.dhtOk ? FLAG_DHT_OK : 0) |
               (s.bmpOk ? FLAG_BMP_OK : 0) | (s.npkOk ? FLAG_NPK_OK : 0) |
               (s.soilOk ? FLAG_SOIL_OK : 0) | (s.rainOk ? FLAG_RAIN_OK : 0) |
@@ -814,6 +904,7 @@ void controlTask(void* pv) {
 
     uint32_t now = millis();
     lastSnapshotMs = now;
+    updateAlerts(s, now);
     runIrrigationLogic(s, now);
 
     if (now - lastRecordMs >= CLOUD_SYNC_INTERVAL) {
@@ -876,6 +967,16 @@ void buildRecordJson(const LogRecord& r, FirebaseJson& json) {
   json.set("latency/boot_cloud_rtt_ms", (int)bootCloudLatencyMs);
   json.set("latency/last_cloud_rtt_ms", (int)lastCloudLatencyMs);
   json.set("latency/local_mcu_to_valve_us", (int)r.localValveLatUs);
+
+  json.set("irrigation/water_today_l_per_plant", round(r.waterLitersToday * 100.0f) / 100.0f);
+  json.set("irrigation/daily_limit_l_per_plant", MAX_LITERS_PER_PLANT_PER_DAY);
+
+  json.set("disease/mildew_risk", mildewRiskText(r.alerts));
+  json.set("disease/favourable_hours", round(r.mildewHours * 10.0f) / 10.0f);
+  json.set("disease/model", "rule-based placeholder (G3: edge ML)");
+
+  json.set("alerts/npk_low", (bool)(r.alerts & ALERT_NPK_LOW));
+  json.set("alerts/water_ingress", (bool)(r.alerts & ALERT_WATER_INGRESS));
 
   json.set("health/green_lamp", "ON");
   json.set("health/red_lamp", (r.flags & FLAG_ERROR) ? "ON" : "OFF");
@@ -947,7 +1048,7 @@ void cloudTask(void* pv) {
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   // SNTP keeps retrying and re-syncing in the background once Wi-Fi is up
-  configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET, NTP_SERVER_1, NTP_SERVER_2);
+  configTzTime(TZ_EGYPT, NTP_SERVER_1, NTP_SERVER_2);
 
   config.database_url = DATABASE_URL;
   config.signer.tokens.legacy_token = DATABASE_SECRET;
