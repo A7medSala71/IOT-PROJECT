@@ -100,17 +100,23 @@ const unsigned long SENSOR_STALE_MS        = 90000UL;  // no sensor data this lo
 // ==========================================
 // 4. CALIBRATION & IRRIGATION THRESHOLDS
 // ==========================================
-const uint16_t N_OFFSET = 37, P_OFFSET = 52, K_OFFSET = 104;
-const float N_SCALE = 5.0, P_SCALE = 2.5, K_SCALE = 6.67;
+// NPK probe (RS485, registers 0x1E-0x20) already reports mg/kg
+// (0-1999 mg/kg, 1 mg/kg resolution), so the common practice is to use the
+// register values directly: offset 0, scale 1.
+// >>> Re-check against a lab soil test each season (G1 plan) and set
+//     mg/kg = (raw - OFFSET) * SCALE from the two reference points. <<<
+const uint16_t N_OFFSET = 0, P_OFFSET = 0, K_OFFSET = 0;
+const float N_SCALE = 1.0, P_SCALE = 1.0, K_SCALE = 1.0;
 
-// Soil probe calibration (raw ADC counts).
-// >>> CALIBRATE ON SITE: bury the probe in the greenhouse soil, read the raw
-//     value when the soil is dry (wilting) and right after a full watering
-//     (field capacity), and put those numbers here. <<<
+// Soil probe calibration (raw ADC counts), resistive probe on ESP32 12-bit ADC.
+// Common ESP32 values for this probe: dry ~4095, wet ~1000-1400. The bench
+// test read 959 in wet dummy soil, so the wet endpoint is set just below it.
 // The dry endpoint must stay BELOW ADC_RAIL_HIGH (4090): a reading of 4095
 // is what an unplugged probe gives, so it is treated as a sensor fault.
-const int   SOIL_RAW_DRY            = 3800;  // placeholder until calibrated
-const int   SOIL_RAW_WET            = 1500;  // placeholder until calibrated
+// >>> Re-check on site: raw value in dry greenhouse soil and right after a
+//     full watering, then update these two numbers. <<<
+const int   SOIL_RAW_DRY            = 4000;  // dry soil (kept under the 4090 open-wire limit)
+const int   SOIL_RAW_WET            = 950;   // saturated soil (bench: 959 in wet dummy soil)
 
 // Thresholds in % of the calibrated range (0% = dry endpoint, 100% = wet).
 // Zucchini need steady root-zone moisture: drought stress raises
@@ -228,6 +234,7 @@ struct SensorSnapshot {
   float    hum;                   bool dhtOk;
   float    pressHpa;              bool bmpOk;
   uint16_t n, p, k;               bool npkOk;
+  uint16_t nRaw, pRaw, kRaw;      // probe registers before calibration
 };
 
 #define FLAG_VALVE_OPEN  0x01
@@ -577,6 +584,7 @@ void readAllSensors(SensorSnapshot& s, bool& bmpConnected) {
   }
 
   s.n = s.p = s.k = 0;
+  s.nRaw = s.pRaw = s.kRaw = 0;
   s.npkOk = false;
   for (int attempt = 0; attempt < 3; attempt++) {
     uint8_t res = node.readHoldingRegisters(0x001E, 3);
@@ -584,6 +592,7 @@ void readAllSensors(SensorSnapshot& s, bool& bmpConnected) {
       uint16_t raw_n = node.getResponseBuffer(0);
       uint16_t raw_p = node.getResponseBuffer(1);
       uint16_t raw_k = node.getResponseBuffer(2);
+      s.nRaw = raw_n; s.pRaw = raw_p; s.kRaw = raw_k;
       s.n = (raw_n > N_OFFSET) ? ((raw_n - N_OFFSET) * N_SCALE) : 0;
       s.p = (raw_p > P_OFFSET) ? ((raw_p - P_OFFSET) * P_SCALE) : 0;
       s.k = (raw_k > K_OFFSET) ? ((raw_k - K_OFFSET) * K_SCALE) : 0;
@@ -815,7 +824,8 @@ void runIrrigationLogic(const SensorSnapshot& s, uint32_t now) {
   else         logf("BMP180 Sensor   : ERROR (Not responding)\n");
   if (s.dhtOk) logf("DHT Filtered    : Temp=%.2f C | Humidity=%.1f %%\n", s.tempC, s.hum);
   else         logf("DHT Sensor      : ERROR (Read failed)\n");
-  if (s.npkOk) logf("NPK Filtered    : N=%u mg/kg | P=%u mg/kg | K=%u mg/kg\n", s.n, s.p, s.k);
+  if (s.npkOk) logf("NPK Filtered    : N=%u mg/kg | P=%u mg/kg | K=%u mg/kg (Raw %u/%u/%u)\n",
+                    s.n, s.p, s.k, s.nRaw, s.pRaw, s.kRaw);
   else         logf("NPK Sensor      : ERROR (RS485 Timeout)\n");
   logf("Rain & Soil     : Rain=%d%% (Raw %d)%s | Soil=%d%% (Raw %d)%s\n",
        s.rainPercent, s.rainRaw, s.rainOk ? "" : " FAULT",
